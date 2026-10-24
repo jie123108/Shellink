@@ -205,7 +205,7 @@ export class RemoteEdit {
     private readonly opLock: SessionOpLock,
   ) {}
 
-  private decodeCache = new Map<string, 'openssl' | 'base64'>()
+  private decodeCache = new Map<string, 'openssl' | 'base64' | 'python3' | 'xxd'>()
 
   clearSession(sessionId: string): void {
     this.engineCache.delete(sessionId)
@@ -291,7 +291,7 @@ export class RemoteEdit {
     throw new TransferError('No remote edit engine is available (requires python3, python>=3, or sed)', 502)
   }
 
-  private async probeDecoder(session: BaseSession, timeoutMs: number, signal?: AbortSignal): Promise<'openssl' | 'base64'> {
+  private async probeDecoder(session: BaseSession, timeoutMs: number, signal?: AbortSignal): Promise<'openssl' | 'base64' | 'python3' | 'xxd'> {
     const cached = this.decodeCache.get(session.id)
     if (cached) return cached
     // Leading \n on each branch: this probe runs after stty -echo in the caller, so a
@@ -301,6 +301,8 @@ export class RemoteEdit {
       [
         "if command -v openssl >/dev/null 2>&1; then printf '\\nSP_DEC:openssl\\n'",
         "elif command -v base64 >/dev/null 2>&1; then printf '\\nSP_DEC:base64\\n'",
+        "elif command -v python3 >/dev/null 2>&1; then printf '\\nSP_DEC:python3\\n'",
+        "elif command -v xxd >/dev/null 2>&1; then printf '\\nSP_DEC:xxd\\n'",
         "else printf '\\nSP_DEC:none\\n'; fi",
       ].join('\n'),
       Math.min(timeoutMs, 15_000),
@@ -308,17 +310,17 @@ export class RemoteEdit {
     )
     if (probe.timedOut) throw new TransferError('Timed out probing the remote decoder', 504)
     const m = (() => {
-      const re = /(?:^|\r?\n)SP_DEC:(openssl|base64|none)/g
+      const re = /(?:^|\r?\n)SP_DEC:(openssl|base64|python3|xxd|none)/g
       let last: RegExpExecArray | null = null
       let cur: RegExpExecArray | null
       while ((cur = re.exec(probe.output)) !== null) last = cur
       return last
     })()
-    if (m?.[1] === 'openssl' || m?.[1] === 'base64') {
+    if (m?.[1] === 'openssl' || m?.[1] === 'base64' || m?.[1] === 'python3' || m?.[1] === 'xxd') {
       this.decodeCache.set(session.id, m[1])
       return m[1]
     }
-    throw new TransferError('No remote base64 decoder is available (requires openssl or base64)', 502)
+    throw new TransferError('No remote file decoder is available (requires openssl, base64, python3, or xxd)', 502)
   }
 
   private async writeRemoteBase64File(
@@ -326,14 +328,14 @@ export class RemoteEdit {
     remotePath: string,
     data: Buffer,
     timeoutMs: number,
-    decoder: 'openssl' | 'base64',
+    decoder: 'openssl' | 'base64' | 'python3' | 'xxd',
     signal?: AbortSignal,
   ): Promise<void> {
     const token = crypto.randomBytes(4).toString('hex')
     const out = shellQuote(remotePath)
     const b64Name = `/tmp/e${token}`
     const quotedB64 = shellQuote(b64Name)
-    const b64 = data.toString('base64')
+    const encoded = decoder === 'xxd' ? data.toString('hex') : data.toString('base64')
     const marker = `SP_WROTE_${token}`
 
     // One chunk per write, each carrying its own acknowledgement, and never more than
@@ -343,8 +345,8 @@ export class RemoteEdit {
     // burstWrite for the failure this pacing was derived from.
     const chunkSize = 768
     session.write(`: > ${quotedB64}\n`)
-    for (let i = 0; i < b64.length; i += chunkSize) {
-      const chunk = b64.slice(i, i + chunkSize)
+    for (let i = 0; i < encoded.length; i += chunkSize) {
+      const chunk = encoded.slice(i, i + chunkSize)
       const sync = `SP_S_${token}_${i}`
       const syncSeq = session.lastSeq
       session.write(`printf '%s' '${chunk}' >> ${quotedB64}; ${echoProofEcho(sync)}\n`)
@@ -359,10 +361,13 @@ export class RemoteEdit {
       }
     }
 
-    const decode =
-      decoder === 'openssl'
-        ? `openssl base64 -d -A -in ${quotedB64} -out ${out}`
-        : `base64 -d < ${quotedB64} > ${out}`
+    const decode = decoder === 'openssl'
+      ? `openssl base64 -d -A -in ${quotedB64} -out ${out}`
+      : decoder === 'base64'
+        ? `base64 -d < ${quotedB64} > ${out}`
+        : decoder === 'python3'
+          ? `python3 -c ${shellQuote(`import base64; open(${JSON.stringify(remotePath)},"wb").write(base64.b64decode(open(${JSON.stringify(b64Name)},"rb").read()))`)}`
+          : `xxd -r -p < ${quotedB64} > ${out}`
 
     const drain = `SP_DRAIN_${token}`
     let startSeq = session.lastSeq
@@ -496,8 +501,17 @@ export class RemoteEdit {
 
     // 用 python-free 方式：把 oldText 经 base64 落到临时文件，再用 grep -F -c 计次
     const remaining = Math.max(timeoutMs - (Date.now() - startAt), 10_000)
+    const decoder = await this.probeDecoder(session, remaining, signal)
+    const oldEncoded = decoder === 'xxd' ? Buffer.from(oldText, 'utf-8').toString('hex') : oldB64
+    const decodeOld = decoder === 'openssl'
+      ? 'openssl base64 -d -A'
+      : decoder === 'base64'
+        ? 'base64 -d'
+        : decoder === 'python3'
+          ? `python3 -c ${shellQuote('import sys,base64; sys.stdout.buffer.write(base64.b64decode(sys.stdin.buffer.read()))')}`
+          : 'xxd -r -p'
     const cmd = [
-      `OLD=$(printf '%s' ${shellQuote(oldB64)} | (base64 -d 2>/dev/null || openssl base64 -d -A))`,
+      `OLD=$(printf '%s' ${shellQuote(oldEncoded)} | ${decodeOld})`,
       `if [ ! -f ${quoted} ]; then echo SP_EDIT:err:missing:file not found; exit 0; fi`,
       `if [ ! -r ${quoted} ] || [ ! -w ${quoted} ]; then echo SP_EDIT:err:io:file not readable/writable; exit 0; fi`,
       // grep -F -c：固定字符串计数；无匹配时部分 grep 返回 exit 1，用 || true
@@ -555,9 +569,9 @@ export class RemoteEdit {
         this.assertReady(session)
 
         if (engine === 'python3' || engine === 'python') {
-          return this.runPythonEdit(session, engine, pathClean, edits, timeoutMs, startAt, signal)
+          return await this.runPythonEdit(session, engine, pathClean, edits, timeoutMs, startAt, signal)
         }
-        return this.runSedEdit(session, pathClean, edits, timeoutMs, startAt, signal)
+        return await this.runSedEdit(session, pathClean, edits, timeoutMs, startAt, signal)
       } finally {
         // Clear buffered OSC junk, leave the internal region, then restore echo
         // publicly so the prompt is visible again in Web/history.

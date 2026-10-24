@@ -35,7 +35,8 @@ function scriptWaitForStable(
   let i = 0
   s.waitForStable = async (_timeoutMs: number) => {
     const step = steps[i++] ?? {}
-    if (step.text) stored.push({ seq: s.lastSeq, plain: step.text })
+    // Production history uses seq > since; model a newly emitted output chunk.
+    if (step.text) stored.push({ seq: s.lastSeq + 1, plain: step.text })
     return { state: s.state, timedOut: !!step.timedOut }
   }
 }
@@ -51,7 +52,7 @@ function scriptWriteMarkers(s: MockSession, stored: Array<{ seq: number; plain: 
     orig(chunk, opts)
     if (chunk.includes("printf '\\n%s%s\\n'")) {
       const marker = extractEchoProofMarker(chunk)
-      if (marker) stored.push({ seq: s.lastSeq, plain: `${marker}\n` })
+      if (marker) stored.push({ seq: s.lastSeq + 1, plain: `${marker}\n` })
     }
   }
 }

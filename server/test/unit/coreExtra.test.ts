@@ -94,7 +94,7 @@ describe('RemoteEdit catch cleanup and defensive branches', () => {
     const origWait = s.waitForStable.bind(s)
     s.waitForStable = async (timeoutMs: number) => {
       const text = replies[step++] ?? '$ '
-      queueMicrotask(() => s.feed(text))
+      queueMicrotask(() => { s.feed(text); s.forceState('WAITING_INPUT') })
       return origWait(timeoutMs)
     }
 

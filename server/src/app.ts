@@ -29,7 +29,12 @@ export async function buildApp(opts: BuildAppOptions = {}): Promise<FastifyInsta
     logger: opts.logger === undefined ? { level: 'info' } : opts.logger,
   })
 
-  await app.register(cors, { origin: true })
+  await app.register(cors, {
+    origin: (origin, callback) => {
+      if (!origin || config.corsOrigins.includes(origin)) return callback(null, true)
+      return callback(null, false)
+    },
+  })
   await app.register(multipart, {
     limits: {
       fileSize: config.transferMaxBytes,

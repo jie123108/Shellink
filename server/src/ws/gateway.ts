@@ -1,6 +1,8 @@
 import type { Server as HttpServer } from 'node:http'
 import { WebSocketServer, WebSocket } from 'ws'
-import { checkToken, isLocalRequest } from '../api/auth.js'
+import { config } from '../config.js'
+import { isAllowedOrigin } from '../api/auth.js'
+import { WS_PROTOCOL, WS_TICKET_PREFIX, wsTickets } from './tickets.js'
 import { bus } from '../core/events.js'
 import {
   collapseBase64Payloads,
@@ -11,16 +13,26 @@ import { sessionService } from '../services/SessionService.js'
 
 /**
  * WebSocket gateway:
- * - /shellink/ws/sessions/{id}?token=xxx: per-session terminal stream
- * - /shellink/ws/events?token=xxx: global session-state event stream
+ * - /shellink/ws/sessions/{id}: per-session terminal stream
+ * - /shellink/ws/events: global session-state event stream
+ * Authenticate with a single-use ticket from POST /shellink/api/auth/ws-ticket.
  */
 export function setupWsGateway(server: HttpServer): void {
-  const terminalWss = new WebSocketServer({ noServer: true })
-  const eventsWss = new WebSocketServer({ noServer: true })
+  const options = {
+    noServer: true as const,
+    // Never echo the credential in the handshake response.
+    handleProtocols: (protocols: Set<string>) => protocols.has(WS_PROTOCOL) ? WS_PROTOCOL : false,
+  }
+  const terminalWss = new WebSocketServer(options)
+  const eventsWss = new WebSocketServer(options)
 
   server.on('upgrade', (req, socket, head) => {
     const url = new URL(req.url ?? '/', 'http://localhost')
-    const ok = isLocalRequest(req) || checkToken(url.searchParams.get('token') ?? undefined)
+    const protocols = (req.headers['sec-websocket-protocol'] ?? '').split(',').map((value) => value.trim())
+    const credentials = protocols.filter((value) => value.startsWith(WS_TICKET_PREFIX))
+    const ticket = credentials.length === 1 ? credentials[0]!.slice(WS_TICKET_PREFIX.length) : undefined
+    const ok = isAllowedOrigin(req) && protocols.includes(WS_PROTOCOL)
+      && wsTickets.consume(ticket, url.pathname, req.headers.host ?? '', req.headers.origin)
     if (!ok) {
       socket.write('HTTP/1.1 401 Unauthorized\r\n\r\n')
       socket.destroy()
@@ -44,7 +56,12 @@ export function setupWsGateway(server: HttpServer): void {
 }
 
 function send(ws: WebSocket, payload: Record<string, unknown>): void {
-  if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify(payload))
+  if (ws.readyState !== WebSocket.OPEN) return
+  if (ws.bufferedAmount > config.socketMaxQueueBytes) {
+    ws.close(1013, 'WebSocket client is too slow')
+    return
+  }
+  ws.send(JSON.stringify(payload))
 }
 
 function handleTerminalConnection(ws: WebSocket, sessionId: string): void {

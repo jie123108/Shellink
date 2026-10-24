@@ -20,7 +20,7 @@ import { Terminal } from '@xterm/xterm'
 import { FitAddon } from '@xterm/addon-fit'
 import { WebLinksAddon } from '@xterm/addon-web-links'
 import '@xterm/xterm/css/xterm.css'
-import { api, wsUrl, downloadSessionFile, uploadSessionFile } from '../api'
+import { api, openWebSocket, downloadSessionFile, uploadSessionFile } from '../api'
 import { useI18n } from 'vue-i18n'
 import { useTheme } from '../theme/useTheme'
 
@@ -66,6 +66,7 @@ const canTransfer = computed(
 let term: Terminal | null = null
 let fit: FitAddon | null = null
 let ws: WebSocket | null = null
+const connectionAbort = new AbortController()
 let resizeObserver: ResizeObserver | null = null
 
 const stateColor: Record<string, 'default' | 'success' | 'warning' | 'error' | 'info'> = {
@@ -213,7 +214,7 @@ watch(themeId, () => {
   }
 })
 
-onMounted(() => {
+onMounted(async () => {
   term = new Terminal({
     fontSize: 13,
     fontFamily: 'var(--font-mono), Menlo, Monaco, "Courier New", monospace',
@@ -241,12 +242,20 @@ onMounted(() => {
     ) {
       return
     }
-    if (mode.value === 'MANUAL' || state.value === 'CONNECTING') {
-      ws?.send(JSON.stringify({ type: 'input', data }))
+    if ((mode.value === 'MANUAL' || state.value === 'CONNECTING') && ws?.readyState === WebSocket.OPEN) {
+      ws.send(JSON.stringify({ type: 'input', data }))
     }
   })
 
-  ws = new WebSocket(wsUrl(`/sessions/${props.sessionId}`))
+  resizeObserver = new ResizeObserver(() => fitIfVisible())
+  resizeObserver.observe(termRef.value!)
+
+  try {
+    ws = await openWebSocket(`/sessions/${props.sessionId}`, connectionAbort.signal)
+  } catch (error) {
+    if (!connectionAbort.signal.aborted) message.error((error as Error).message)
+    return
+  }
   ws.onopen = () => {
     connected.value = true
     sendResize()
@@ -278,11 +287,10 @@ onMounted(() => {
     }
   }
 
-  resizeObserver = new ResizeObserver(() => fitIfVisible())
-  resizeObserver.observe(termRef.value!)
 })
 
 onBeforeUnmount(() => {
+  connectionAbort.abort()
   resizeObserver?.disconnect()
   ws?.close()
   term?.dispose()

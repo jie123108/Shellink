@@ -73,7 +73,7 @@ async function readErrorMessage(res: Response): Promise<string> {
 
 export async function api<T = unknown>(
   path: string,
-  options: { method?: string; body?: unknown } = {},
+  options: { method?: string; body?: unknown; signal?: AbortSignal } = {},
 ): Promise<T> {
   const token = getToken()
   const res = await fetch(`${HTTP_API_PREFIX}${path}`, {
@@ -83,6 +83,7 @@ export async function api<T = unknown>(
       ...(options.body !== undefined ? { 'content-type': 'application/json' } : {}),
     },
     body: options.body !== undefined ? JSON.stringify(options.body) : undefined,
+    signal: options.signal,
   })
   await handleAuth(res)
   if (res.status === 204) return undefined as T
@@ -161,9 +162,20 @@ export async function uploadSessionFile(
 
 export function wsUrl(path: string): string {
   const proto = window.location.protocol === 'https:' ? 'wss' : 'ws'
-  const token = getToken()
-  const qs = token ? `?token=${encodeURIComponent(token)}` : ''
-  return `${proto}://${window.location.host}${WS_PREFIX}${path}${qs}`
+  return `${proto}://${window.location.host}${WS_PREFIX}${path}`
+}
+
+/** Exchange the HTTP credential for a single-use, path-bound WebSocket ticket. */
+export async function openWebSocket(path: string, signal?: AbortSignal): Promise<WebSocket> {
+  const { ticket } = await api<{ ticket: string }>('/auth/ws-ticket', {
+    method: 'POST', body: { path: `${WS_PREFIX}${path}` }, signal,
+  })
+  signal?.throwIfAborted()
+  const socket = new WebSocket(wsUrl(path), ['shellink', `shellink-ticket.${ticket}`])
+  const abort = () => socket.close()
+  signal?.addEventListener('abort', abort, { once: true })
+  socket.addEventListener('close', () => signal?.removeEventListener('abort', abort), { once: true })
+  return socket
 }
 
 // ---------- Types ----------

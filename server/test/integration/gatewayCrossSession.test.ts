@@ -6,10 +6,12 @@ import { setupWsGateway } from '../../src/ws/gateway.js'
 import { TestClient, waitForState } from '../helpers/client.js'
 import { resetDb } from '../helpers/resetDb.js'
 import { sleep } from '../helpers/wait.js'
+import { wsProtocols } from '../helpers/wsTicket.js'
 
-function openWs(url: string): Promise<WebSocket> {
+async function openWs(url: string): Promise<WebSocket> {
+  const protocols = await wsProtocols(url)
   return new Promise((resolve, reject) => {
-    const ws = new WebSocket(url)
+    const ws = new WebSocket(url, protocols)
     ws.once('open', () => resolve(ws))
     ws.once('error', reject)
   })
@@ -41,7 +43,7 @@ describe('WS gateway cross-session isolation', () => {
     const sidB = await createBashSession(client, 'gw-cross-b')
 
     const msgsA: Array<{ type: string; state?: string; mode?: string; reason?: string }> = []
-    const wsA = await openWs(`ws://127.0.0.1:${port}/shellink/ws/sessions/${sidA}?token=test-token`)
+    const wsA = await openWs(`ws://127.0.0.1:${port}/shellink/ws/sessions/${sidA}`)
     wsA.on('message', (buf) => msgsA.push(JSON.parse(buf.toString())))
     await sleep(50)
     msgsA.length = 0 // drop the initial replay/status frames
@@ -89,9 +91,11 @@ describe('WS gateway cross-session isolation', () => {
           // upgrade completes, which can race the client's own 'open' handler.
           // Attach the message listener before waiting for 'open' so nothing is missed.
           const msgs: Array<{ type: string; state?: string; mode?: string; data?: string }> = []
+          const url = `ws://127.0.0.1:${port}/shellink/ws/sessions/does-not-exist`
+          const protocols = await wsProtocols(url)
           const ws = await new Promise<WebSocket>((resolve, reject) => {
             const socket = new WebSocket(
-              `ws://127.0.0.1:${port}/shellink/ws/sessions/does-not-exist?token=test-token`,
+              url, protocols,
             )
             socket.on('message', (buf) => msgs.push(JSON.parse(buf.toString())))
             socket.once('open', () => resolve(socket))

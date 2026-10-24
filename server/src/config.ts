@@ -53,20 +53,34 @@ export function parseOptionalBool(raw: string | undefined, name: string): boolea
 
 const dataHome = defaultDataHome()
 const socketPath = defaultSocketPath()
-const maxFrameBytes = Number(process.env.SHELLINK_MAX_FRAME_BYTES ?? 16 * 1024 * 1024)
-const transferMaxBytes = Number(process.env.SHELLINK_TRANSFER_MAX_BYTES ?? 6_291_456)
-if (!Number.isSafeInteger(maxFrameBytes) || maxFrameBytes < 1024) throw new Error('SHELLINK_MAX_FRAME_BYTES is invalid')
-if (!Number.isSafeInteger(transferMaxBytes) || transferMaxBytes < 0 || transferMaxBytes > maxFrameBytes) throw new Error('The file transfer limit cannot exceed the socket frame limit')
+export function parseIntegerEnv(name: string, raw: string | undefined, fallback: number, min: number, max: number): number {
+  const value = raw === undefined || raw.trim() === '' ? fallback : Number(raw)
+  if (!Number.isSafeInteger(value) || value < min || value > max) {
+    throw new Error(`${name} must be an integer between ${min} and ${max}; got ${raw ?? String(fallback)}`)
+  }
+  return value
+}
+
+const maxFrameBytes = parseIntegerEnv('SHELLINK_MAX_FRAME_BYTES', process.env.SHELLINK_MAX_FRAME_BYTES, 16 * 1024 * 1024, 1024, 256 * 1024 * 1024)
+const transferMaxBytes = parseIntegerEnv('SHELLINK_TRANSFER_MAX_BYTES', process.env.SHELLINK_TRANSFER_MAX_BYTES, 6_291_456, 0, maxFrameBytes)
+const host = process.env.SHELLINK_HOST ?? '127.0.0.1'
+const token = process.env.SHELLINK_TOKEN ?? 'change-me'
+const hostIsLoopback = ['127.0.0.1', '::1', 'localhost'].includes(host.toLowerCase())
+if (!hostIsLoopback && (!process.env.SHELLINK_TOKEN || token === 'change-me')) {
+  throw new Error('SHELLINK_TOKEN must be explicitly set to a non-default value when SHELLINK_HOST is not loopback')
+}
 
 export const config = {
   dataHome,
   socketPath,
   logPath: path.resolve(process.env.SHELLINK_LOG ?? path.join(dataHome, 'shellink.log')),
   pidPath: path.join(dataHome, 'shellink.pid'),
-  port: Number(process.env.SHELLINK_PORT ?? 7070),
-  host: process.env.SHELLINK_HOST ?? '127.0.0.1',
+  // Port 0 remains supported for tests and callers that request an ephemeral port.
+  port: parseIntegerEnv('SHELLINK_PORT', process.env.SHELLINK_PORT, 7070, 0, 65535),
+  host,
   httpEnabled: !['0', 'false', 'no'].includes((process.env.SHELLINK_HTTP_ENABLED ?? 'true').toLowerCase()),
-  token: process.env.SHELLINK_TOKEN ?? 'change-me',
+  token,
+  corsOrigins: (process.env.SHELLINK_CORS_ORIGINS ?? '').split(',').map((value) => value.trim()).filter(Boolean),
   /**
    * Force whether sensitive ops (session record delete/purge) require a Bearer token.
    * `undefined` = derive from whether the request is local.
@@ -78,13 +92,13 @@ export const config = {
   masterKey: loadMasterKey(dataHome),
   dbPath: path.resolve(process.env.SHELLINK_DB ?? path.join(dataHome, 'shellink.db')),
   maxFrameBytes,
-  socketMaxQueueBytes: Number(process.env.SHELLINK_SOCKET_MAX_QUEUE_BYTES ?? 4 * 1024 * 1024),
-  silenceThresholdMs: Number(process.env.SHELLINK_SILENCE_MS ?? 800),
-  execDefaultTimeoutMs: Number(process.env.SHELLINK_EXEC_TIMEOUT_MS ?? 20_000),
+  socketMaxQueueBytes: parseIntegerEnv('SHELLINK_SOCKET_MAX_QUEUE_BYTES', process.env.SHELLINK_SOCKET_MAX_QUEUE_BYTES, 4 * 1024 * 1024, 1024, 256 * 1024 * 1024),
+  silenceThresholdMs: parseIntegerEnv('SHELLINK_SILENCE_MS', process.env.SHELLINK_SILENCE_MS, 800, 1, 3_600_000),
+  execDefaultTimeoutMs: parseIntegerEnv('SHELLINK_EXEC_TIMEOUT_MS', process.env.SHELLINK_EXEC_TIMEOUT_MS, 20_000, 1_000, 600_000),
   transferMaxBytes,
-  transferTimeoutMs: Number(process.env.SHELLINK_TRANSFER_TIMEOUT_MS ?? 120_000),
-  editTimeoutMs: Number(process.env.SHELLINK_EDIT_TIMEOUT_MS ?? 25_000),
-  sshReadyTimeoutMs: Number(process.env.SHELLINK_SSH_READY_TIMEOUT_MS ?? 30_000),
+  transferTimeoutMs: parseIntegerEnv('SHELLINK_TRANSFER_TIMEOUT_MS', process.env.SHELLINK_TRANSFER_TIMEOUT_MS, 120_000, 1_000, 600_000),
+  editTimeoutMs: parseIntegerEnv('SHELLINK_EDIT_TIMEOUT_MS', process.env.SHELLINK_EDIT_TIMEOUT_MS, 25_000, 1_000, 600_000),
+  sshReadyTimeoutMs: parseIntegerEnv('SHELLINK_SSH_READY_TIMEOUT_MS', process.env.SHELLINK_SSH_READY_TIMEOUT_MS, 30_000, 1_000, 600_000),
 }
 
 export function webUiUrl(): string {

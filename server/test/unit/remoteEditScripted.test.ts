@@ -33,11 +33,13 @@ describe('RemoteEdit scripted sed path', () => {
       origWrite(data, opts)
       queueMicrotask(() => {
         if (data.includes('SP_EDIT_ENGINE')) {
-          s.feed('SP_EDIT_ENGINE:sed\n$ ')
+          s.feed('SP_EDIT_ENGINE:sed\n$ '); s.forceState('WAITING_INPUT')
+        } else if (data.includes('SP_DEC')) {
+          s.feed('SP_DEC:base64\n$ '); s.forceState('WAITING_INPUT')
         } else if (data.includes('SP_EDIT:') || data.includes('sed ') || data.includes('grep -F')) {
-          s.feed('SP_EDIT:ok:1\n$ ')
+          s.feed('SP_EDIT:ok:1\n$ '); s.forceState('WAITING_INPUT')
         } else {
-          s.feed('$ ')
+          s.feed('$ '); s.forceState('WAITING_INPUT')
         }
       })
     }

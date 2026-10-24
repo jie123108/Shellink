@@ -5,6 +5,7 @@
 
 import type { Context } from '@deepseek-ai/cordis'
 import type { ToolRunContext } from '@deepseek-ai/dsh-tools'
+import type { JsonValue } from '@deepseek-ai/dsh-tools'
 import { defineTool } from '@deepseek-ai/dsh-tools'
 import { ApprovalGate } from './approval.js'
 import { formatRpcError } from './errors.js'
@@ -44,6 +45,10 @@ const FOREGROUND_JOB_OUTPUT = {
 
 function json(value: unknown): string {
   return JSON.stringify(value, null, 2)
+}
+
+function jsonObject(value: object): Record<string, JsonValue> {
+  return value as Record<string, JsonValue>
 }
 
 function asError(error: unknown): never {
@@ -111,7 +116,7 @@ export function apply(ctx: Context): void {
     isConcurrencySafe: () => true,
     async execute(args) {
       try {
-        return { profiles: await service.listProfiles(args.query) }
+        return { profiles: (await service.listProfiles(args.query)).map(jsonObject) }
       } catch (error) { asError(error) }
     },
     presentCall: args => ({ card: 'generic', title: 'List Shellink profiles', kind: 'read', rawInput: args.query ?? '' }),
@@ -130,7 +135,7 @@ export function apply(ctx: Context): void {
     isConcurrencySafe: () => true,
     async execute(args) {
       try {
-        return { profile: await service.getProfile(args.profile_id) }
+        return { profile: jsonObject(await service.getProfile(args.profile_id)) }
       } catch (error) { asError(error) }
     },
     presentCall: args => ({ card: 'generic', title: 'Get Shellink profile', kind: 'read', rawInput: args.profile_id }),
@@ -171,7 +176,7 @@ export function apply(ctx: Context): void {
             ...args.unique_id !== undefined ? { uniqueId: args.unique_id } : {},
           }, 'create')
           return {
-            profile: await service.createProfile({
+            profile: jsonObject(await service.createProfile({
               name: args.name,
               ...args.connect_type ? { connectType: args.connect_type } : {},
               ...args.command !== undefined ? { command: args.command } : {},
@@ -187,7 +192,7 @@ export function apply(ctx: Context): void {
               ...args.rows !== undefined ? { rows: args.rows } : {},
               ...args.prompt_regex !== undefined ? { promptRegex: args.prompt_regex } : {},
               ...args.unique_id !== undefined ? { uniqueId: args.unique_id } : {},
-            }),
+            })),
           }
         } catch (error) { asError(error) }
       },
@@ -229,7 +234,7 @@ export function apply(ctx: Context): void {
             ...args.unique_id !== undefined ? { uniqueId: args.unique_id } : {},
           }, 'update')
           return {
-            profile: await service.updateProfile(args.profile_id, {
+            profile: jsonObject(await service.updateProfile(args.profile_id, {
               ...args.name !== undefined ? { name: args.name } : {},
               ...args.connect_type ? { connectType: args.connect_type } : {},
               ...args.command !== undefined ? { command: args.command } : {},
@@ -245,7 +250,7 @@ export function apply(ctx: Context): void {
               ...args.rows !== undefined ? { rows: args.rows } : {},
               ...args.prompt_regex !== undefined ? { promptRegex: args.prompt_regex } : {},
               ...args.unique_id !== undefined ? { uniqueId: args.unique_id } : {},
-            }),
+            })),
           }
         } catch (error) { asError(error) }
       },
@@ -286,7 +291,7 @@ export function apply(ctx: Context): void {
     isConcurrencySafe: () => true,
     async execute() {
       try {
-        return { sessions: await service.listSessions() }
+        return { sessions: (await service.listSessions()).map(jsonObject) }
       } catch (error) { asError(error) }
     },
     presentCall: () => ({ card: 'generic', title: 'List Shellink sessions', kind: 'read', rawInput: '' }),
@@ -307,7 +312,7 @@ export function apply(ctx: Context): void {
     async execute(args, exec) {
       try {
         await gate.connect(exec, args.profile_id)
-        return { session: await service.openSession(args.profile_id, args.cols, args.rows) }
+        return { session: jsonObject(await service.openSession(args.profile_id, args.cols, args.rows)) }
       } catch (error) { asError(error) }
     },
     presentCall: args => ({ card: 'generic', title: 'Open Shellink session', kind: 'execute', rawInput: args.profile_id }),
@@ -326,7 +331,7 @@ export function apply(ctx: Context): void {
     isConcurrencySafe: () => true,
     async execute(args) {
       try {
-        return { state: await service.sessionState(args.session_id) }
+        return { state: jsonObject(await service.sessionState(args.session_id)) }
       } catch (error) { asError(error) }
     },
     presentCall: args => ({ card: 'generic', title: 'Shellink session state', kind: 'read', rawInput: args.session_id }),

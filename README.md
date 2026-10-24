@@ -291,7 +291,9 @@ shellink server run                   # Run in the foreground
 
 `server run` is suitable for development or a process manager. The daemon always starts its Unix socket. HTTP/WebSocket support is enabled by default and can be disabled with `SHELLINK_HTTP_ENABLED=false`. HTTP binds to `127.0.0.1` by default; set `SHELLINK_HOST=0.0.0.0` only when remote access is intentional.
 
-Local requests from `localhost` or `127.0.0.1` can omit authentication, including permanent session-record deletes. Remote HTTP and WebSocket requests require `Authorization: Bearer <SHELLINK_TOKEN>` (or the WebSocket token query parameter used by existing clients). The Web UI probes `GET /shellink/api/auth/sensitive-ops` to decide whether a token is required for delete/purge actions.
+Local HTTP requests from `localhost` or `127.0.0.1` can omit authentication, including permanent session-record deletes. Browser requests must also use the daemon origin (or an origin listed in `SHELLINK_CORS_ORIGINS`). Remote HTTP requests require `Authorization: Bearer <SHELLINK_TOKEN>`. The Web UI probes `GET /shellink/api/auth/sensitive-ops` to decide whether a token is required for delete/purge actions.
+
+WebSocket connections use a short-lived ticket instead of the long-lived API token. The Web UI calls `POST /shellink/api/auth/ws-ticket` with `{ "path": "/shellink/ws/events" }` (or the terminal stream path), using HTTP authentication above. It then opens that path with subprotocols `shellink` and `shellink-ticket.<ticket>`. Tickets expire after 30 seconds, can be used once, and are bound to the path, Host, and Origin. Only `shellink` is returned as the negotiated subprotocol. URL `?token=` authentication is no longer accepted; the bundled Web UI is updated together with the daemon. The CLI and SDK continue to use the unchanged Unix-socket protocol.
 
 When nginx (or another reverse proxy) sits in front, the backend usually sees a loopback TCP peer but a public `Host` header. That is treated as remote access: sensitive ops still require a token. `X-Forwarded-For` / `X-Real-IP` are not trusted for the local bypass.
 
@@ -387,7 +389,8 @@ It requires Python 3.9 or newer and an available `shellink` executable. Review s
 | `SHELLINK_HTTP_ENABLED` | Enable HTTP/WebSocket compatibility services | `true` |
 | `SHELLINK_HOST` | HTTP bind address | `127.0.0.1` |
 | `SHELLINK_PORT` | HTTP port | `7070` |
-| `SHELLINK_TOKEN` | API and Web UI token for remote access | `change-me` |
+| `SHELLINK_TOKEN` | API and Web UI token for remote access; required explicitly for non-loopback bind addresses | `change-me` (loopback only) |
+| `SHELLINK_CORS_ORIGINS` | Comma-separated browser origins allowed for cross-origin API access | empty |
 | `SHELLINK_REQUIRE_TOKEN_FOR_SENSITIVE_OPS` | Force token for session delete/purge (`true`/`false`); unset derives from local vs remote | derived from request |
 | `SHELLINK_MASTER_KEY` | 32-byte key as 64 hex characters | Generated on first start |
 | `SHELLINK_DB` | SQLite database path override | `$SHELLINK_HOME/shellink.db` |

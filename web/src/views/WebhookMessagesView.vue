@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import { NButton, NCode, NEmpty, NPopconfirm, NSpace, NTag, useMessage } from 'naive-ui'
-import { api, wsUrl, type WebhookMessage } from '../api'
+import { api, openWebSocket, type WebhookMessage } from '../api'
 import { useI18n } from 'vue-i18n'
 
 const { t, locale } = useI18n()
@@ -9,6 +9,7 @@ const message = useMessage()
 const messages = ref<WebhookMessage[]>([])
 const loading = ref(false)
 let ws: WebSocket | null = null
+const connectionAbort = new AbortController()
 
 const callbackUrl = computed(() => `${window.location.origin}/shellink/webhook/callback`)
 
@@ -61,7 +62,13 @@ function formatTime(value: number): string {
 
 onMounted(async () => {
   await refresh()
-  ws = new WebSocket(wsUrl('/events'))
+  if (connectionAbort.signal.aborted) return
+  try {
+    ws = await openWebSocket('/events', connectionAbort.signal)
+  } catch (error) {
+    if (!connectionAbort.signal.aborted) message.error((error as Error).message)
+    return
+  }
   ws.onmessage = (event) => {
     try {
       const payload = JSON.parse(event.data) as WebhookMessage & { type?: string }
@@ -73,7 +80,7 @@ onMounted(async () => {
   }
 })
 
-onBeforeUnmount(() => ws?.close())
+onBeforeUnmount(() => { connectionAbort.abort(); ws?.close() })
 </script>
 
 <template>

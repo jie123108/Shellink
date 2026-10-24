@@ -116,7 +116,7 @@ export class ShellinkService extends Service {
 
   async createProfile(input: ProfileWriteInput & ProfileSecretRefs & { name: string }): Promise<PublicProfile> {
     const secrets = await this.resolveSecrets(input)
-    return api.createProfile(await this.ensureClient(), { ...withoutRefs(input), ...secrets })
+    return api.createProfile(await this.ensureClient(), { ...withoutRefs(input), name: input.name, ...secrets })
   }
 
   async updateProfile(id: string, input: ProfileWriteInput & ProfileSecretRefs): Promise<PublicProfile> {

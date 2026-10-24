@@ -154,13 +154,13 @@ export class ExecJobRegistry {
     })
   }
 
-  /** Mark any RUNNING jobs for a session as DISCONNECTED and drop all records for that session. */
+  /** Mark any non-terminal jobs for a session as DISCONNECTED and drop records after notifying waiters. */
   clearSession(sessionId: string): void {
     const ids = this.bySession.get(sessionId)
     if (!ids) return
     for (const id of ids) {
       const r = this.jobs.get(id)
-      if (r && r.status === 'RUNNING') this.settle(id, 'DISCONNECTED')
+      if (r && (r.status === 'RUNNING' || r.status === 'TIMED_OUT')) this.settle(id, 'DISCONNECTED')
       this.jobs.delete(id)
     }
     this.bySession.delete(sessionId)

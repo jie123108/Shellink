@@ -5,14 +5,16 @@ import { buildApp } from '../../src/app.js'
 import { setupWsGateway } from '../../src/ws/gateway.js'
 import { TestClient, waitForState } from '../helpers/client.js'
 import { resetDb } from '../helpers/resetDb.js'
+import { wsProtocols } from '../helpers/wsTicket.js'
 
-function openWs(
+async function openWs(
   url: string,
   onMessage: (data: string) => void,
   timeoutMs = 5_000,
 ): Promise<WebSocket> {
+  const protocols = await wsProtocols(url)
   return new Promise((resolve, reject) => {
-    const ws = new WebSocket(url)
+    const ws = new WebSocket(url, protocols)
     // Attach before open so we never miss the immediate replay/status frames
     ws.on('message', (buf) => onMessage(buf.toString()))
     const timer = setTimeout(() => {
@@ -68,11 +70,11 @@ describe('websocket gateway', () => {
     await waitForState(client, sid, ['WAITING_INPUT'], 20_000)
 
     const termMsgs: Array<{ type: string; data?: string; state?: string }> = []
-    const termWs = await openWs(`${wsBase}/shellink/ws/sessions/${sid}?token=test-token`, (raw) => {
+    const termWs = await openWs(`${wsBase}/shellink/ws/sessions/${sid}`, (raw) => {
       termMsgs.push(JSON.parse(raw))
     })
 
-    const evWs = await openWs(`${wsBase}/shellink/ws/events?token=test-token`, () => {})
+    const evWs = await openWs(`${wsBase}/shellink/ws/events`, () => {})
 
     await new Promise((r) => setTimeout(r, 50))
     expect(termMsgs.some((m) => m.type === 'replay')).toBe(true)

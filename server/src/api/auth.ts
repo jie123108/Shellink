@@ -45,6 +45,20 @@ export function checkToken(token: string | undefined): boolean {
   return !!token && token === config.token
 }
 
+/** Browser requests must come from the daemon's own origin or an explicit CORS allowlist. */
+export function isAllowedOrigin(req: FastifyRequest | IncomingMessage): boolean {
+  const origin = req.headers.origin
+  if (typeof origin !== 'string' || origin.length === 0) return true
+  if (config.corsOrigins.includes(origin)) return true
+  try {
+    const parsed = new URL(origin)
+    const host = req.headers.host?.toLowerCase()
+    return !!host && parsed.host.toLowerCase() === host
+  } catch {
+    return false
+  }
+}
+
 /** Extract a Bearer token from request headers. */
 export function extractBearerToken(req: FastifyRequest | IncomingMessage): string | undefined {
   const header = req.headers.authorization
@@ -56,6 +70,10 @@ export function extractBearerToken(req: FastifyRequest | IncomingMessage): strin
  * Authentication: local requests can omit a token; remote requests require a valid Bearer token.
  */
 export async function authGuard(req: FastifyRequest, reply: FastifyReply): Promise<void> {
+  if (!isAllowedOrigin(req)) {
+    reply.code(403).send({ error: 'Forbidden: Origin is not allowed' })
+    return
+  }
   if (isLocalRequest(req)) return
   if (!checkToken(extractBearerToken(req))) {
     reply.code(401).send({ error: 'Unauthorized: invalid Bearer token' })

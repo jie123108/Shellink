@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import type { FastifyInstance } from 'fastify'
 import { WebSocket } from 'ws'
+import { wsProtocols } from '../helpers/wsTicket.js'
 import { buildApp } from '../../src/app.js'
 import { bus } from '../../src/core/events.js'
 import { FileTransfer } from '../../src/core/FileTransfer.js'
@@ -204,8 +205,10 @@ describe('abnormal flows: WS AUTO+WAITING_INPUT input', () => {
       .id
     await waitForState(client, sid, ['WAITING_INPUT'], 20_000)
 
+    const url = `ws://127.0.0.1:${port}/shellink/ws/sessions/${sid}`
+    const protocols = await wsProtocols(url)
     const ws = await new Promise<WebSocket>((resolve, reject) => {
-      const sock = new WebSocket(`ws://127.0.0.1:${port}/shellink/ws/sessions/${sid}?token=test-token`)
+      const sock = new WebSocket(url, protocols)
       sock.once('open', () => resolve(sock))
       sock.once('error', reject)
     })

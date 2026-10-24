@@ -77,20 +77,20 @@ export const sessionUploadStartSchema = z.object({
   id: z.string().min(1),
   path: z.string().min(1),
   data: z.instanceof(Uint8Array),
-  timeoutMs: z.number().int().optional(),
+  timeoutMs: z.number().int().min(1000).max(600_000).optional(),
   sha256: z.string().optional(),
 })
 export const sessionDownloadStartSchema = z.object({
   id: z.string().min(1),
   path: z.string().min(1),
   output: z.string().min(1),
-  timeoutMs: z.number().int().optional(),
+  timeoutMs: z.number().int().min(1000).max(600_000).optional(),
 })
 export const sessionEditStartSchema = z.object({
   id: z.string().min(1),
   path: z.string().min(1),
   edits: z.array(z.object({ oldText: z.string().min(1), newText: z.string() })).min(1),
-  timeoutMs: z.number().int().optional(),
+  timeoutMs: z.number().int().min(1000).max(600_000).optional(),
 })
 export const sessionModeSchema = z.object({ id: z.string().min(1), mode: z.enum(['AUTO', 'MANUAL']) })
 export const sessionResizeSchema = z.object({

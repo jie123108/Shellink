@@ -16,7 +16,7 @@ export interface ClientSubscription {
 /** Unix-socket MessagePack RPC client for a Shellink daemon. */
 export class SocketClient extends EventEmitter {
   private socket: net.Socket | null = null
-  private readonly decoder = new FrameDecoder()
+  private decoder: FrameDecoder | null = null
   private readonly pending = new Map<number, Pending>()
   private nextId = 1
   private readonly messages: SocketClientMessages
@@ -36,10 +36,11 @@ export class SocketClient extends EventEmitter {
     }
     const socket = net.createConnection(this.socketPath)
     this.socket = socket
-    socket.on('data', (chunk) => this.onData(typeof chunk === 'string' ? Buffer.from(chunk) : chunk))
+    this.decoder = new FrameDecoder()
+    socket.on('data', (chunk) => { if (this.socket === socket) this.onData(typeof chunk === 'string' ? Buffer.from(chunk) : chunk) })
     socket.on('error', (error) => this.failAll(error))
     socket.on('close', () => {
-      if (this.socket === socket) this.socket = null
+      if (this.socket === socket) { this.socket = null; this.decoder = null }
       this.failAll(new AppError(RpcErrorCode.UNAVAILABLE, this.messages.daemonClosed, 503))
       this.emit('disconnected')
     })
@@ -67,9 +68,22 @@ export class SocketClient extends EventEmitter {
   }
 
   async subscribe(params: { sessionId?: string; replay?: boolean }, listener: (event: RpcEvent) => void): Promise<ClientSubscription> {
-    const result = await this.request<{ subscriptionId: string; initial: unknown }>('events.subscribe', params)
-    const handler = (event: RpcEvent) => { if (event.subscriptionId === result.subscriptionId) listener(event) }
+    let subscriptionId: string | null = null
+    const buffered: RpcEvent[] = []
+    const handler = (event: RpcEvent) => {
+      if (subscriptionId === null) buffered.push(event)
+      else if (event.subscriptionId === subscriptionId) listener(event)
+    }
     this.on('event', handler)
+    let result: { subscriptionId: string; initial: unknown }
+    try {
+      result = await this.request<{ subscriptionId: string; initial: unknown }>('events.subscribe', params)
+      subscriptionId = result.subscriptionId
+      for (const event of buffered) if (event.subscriptionId === subscriptionId) listener(event)
+    } catch (error) {
+      this.off('event', handler)
+      throw error
+    }
     const detach = () => this.off('event', handler)
     return {
       ...result,
@@ -78,10 +92,11 @@ export class SocketClient extends EventEmitter {
     }
   }
 
-  close(): void { this.socket?.end(); this.socket = null }
+  close(): void { this.socket?.end(); this.socket = null; this.decoder = null }
 
   private onData(chunk: Uint8Array): void {
     try {
+      if (!this.decoder) return
       for (const frame of this.decoder.push(chunk)) {
         if (frame.kind === FrameKind.Event) { this.emit('event', frame.payload as RpcEvent); continue }
         if (frame.kind !== FrameKind.Response) continue

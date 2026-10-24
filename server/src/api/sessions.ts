@@ -17,6 +17,13 @@ function timeout(raw: string | undefined, fallback: number): number {
   return value
 }
 
+function timeoutValue(raw: unknown, fallback: number): number {
+  if (raw === undefined) return fallback
+  const value = Number(raw)
+  if (!Number.isInteger(value) || value < 1000 || value > 600_000) throw new AppError(RpcErrorCode.INVALID_REQUEST, 'timeoutMs must be between 1000 and 600000', 400)
+  return value
+}
+
 export function registerSessionRoutes(app: FastifyInstance): void {
   app.get('/api/sessions', async () => sessionService.list())
   app.post('/api/sessions', async (req, reply) => {
@@ -71,13 +78,13 @@ export function registerSessionRoutes(app: FastifyInstance): void {
     const id = (req.params as { id: string }).id
     const body = req.body as { path?: string; output?: string; timeoutMs?: number }
     if (!body.path?.trim() || !body.output?.trim()) return reply.code(400).send({ error: 'Missing path or output' })
-    try { return sessionService.downloadStart({ id, path: body.path, output: body.output, timeoutMs: body.timeoutMs }) } catch (error) { return sendError(reply, error) }
+    try { return sessionService.downloadStart({ id, path: body.path, output: body.output, timeoutMs: timeoutValue(body.timeoutMs, config.transferTimeoutMs) }) } catch (error) { return sendError(reply, error) }
   })
   app.post('/api/sessions/:id/edit-start', async (req, reply) => {
     const id = (req.params as { id: string }).id
     const body = req.body as { path?: string; edits?: Array<{ oldText: string; newText: string }>; timeoutMs?: number }
     if (!body.path || !Array.isArray(body.edits) || body.edits.length === 0) return reply.code(400).send({ error: 'Invalid parameters' })
-    try { return sessionService.editStart({ id, path: body.path, edits: body.edits, timeoutMs: body.timeoutMs }) } catch (error) { return sendError(reply, error) }
+    try { return sessionService.editStart({ id, path: body.path, edits: body.edits, timeoutMs: timeoutValue(body.timeoutMs, config.editTimeoutMs) }) } catch (error) { return sendError(reply, error) }
   })
   app.get('/api/sessions/:id/download', async (req, reply) => {
     const id = (req.params as { id: string }).id
@@ -112,7 +119,7 @@ export function registerSessionRoutes(app: FastifyInstance): void {
     const id = (req.params as { id: string }).id
     const body = req.body as { path?: string; edits?: Array<{ oldText: string; newText: string }>; timeoutMs?: number }
     if (!body.path || !Array.isArray(body.edits) || body.edits.length === 0) return reply.code(400).send({ error: 'Invalid parameters' })
-    try { return await sessionService.edit(id, body.path, body.edits, body.timeoutMs) } catch (error) { return sendError(reply, error) }
+    try { return await sessionService.edit(id, body.path, body.edits, timeoutValue(body.timeoutMs, config.editTimeoutMs)) } catch (error) { return sendError(reply, error) }
   })
   app.post('/api/sessions/:id/mode', async (req, reply) => {
     try { return sessionService.mode({ id: (req.params as { id: string }).id, ...(req.body as object) }) } catch (error) { return sendError(reply, error) }

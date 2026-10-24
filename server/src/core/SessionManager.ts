@@ -1,6 +1,7 @@
 import crypto from 'node:crypto'
 import fs from 'node:fs'
-import { and, asc, eq, gt, ne } from 'drizzle-orm'
+import path from 'node:path'
+import { and, asc, desc, eq, gt, lt, ne } from 'drizzle-orm'
 import { db, schema } from '../db/index.js'
 import { decryptSecret } from '../db/crypto.js'
 import { config } from '../config.js'
@@ -144,6 +145,8 @@ class SessionManager {
         .run()
       this.fileTransfer.clearSession(e.sessionId)
       this.remoteEdit.clearSession(e.sessionId)
+      for (const job of this.jobs.listForSession(e.sessionId)) this.transferAborts.get(job.id)?.abort()
+      for (const job of this.jobs.listForSession(e.sessionId)) this.transferAborts.delete(job.id)
       this.jobs.clearSession(e.sessionId)
       this.opLock.clear(e.sessionId)
       this.sessions.delete(e.sessionId)
@@ -157,12 +160,17 @@ class SessionManager {
   }
 
   /** Synchronously persist any buffered history chunks; call before any history read. */
-  private flushHistory(): void {
+  flushHistory(): void {
     this.historyFlushScheduled = false
     if (this.pendingHistory.length === 0) return
     const batch = this.pendingHistory
     this.pendingHistory = []
-    db.insert(schema.historyChunks).values(batch).run()
+    try {
+      db.insert(schema.historyChunks).values(batch).run()
+    } catch (error) {
+      this.pendingHistory = [...batch, ...this.pendingHistory]
+      console.error('[Shellink] Failed to flush session history; retaining the batch for retry', error)
+    }
   }
 
   /** 服务重启后，将库中残留的"活跃"会话标记为断开 */
@@ -338,27 +346,32 @@ class SessionManager {
   ): string {
     this.flushHistory()
     const includeInternal = opts.includeInternal !== false
-    const chunks = db
-      .select()
-      .from(schema.historyChunks)
-      .where(
-        and(
-          eq(schema.historyChunks.sessionId, sessionId),
-          eq(schema.historyChunks.direction, 'output'),
-        ),
-      )
-      .orderBy(asc(schema.historyChunks.seq))
-      .all() as HistoryChunkRow[]
+    const chunks: HistoryChunkRow[] = []
+    let before = Number.MAX_SAFE_INTEGER
+    let selectedBytes = 0
+    while (selectedBytes < maxBytes) {
+      const batch = db.select().from(schema.historyChunks)
+        .where(and(eq(schema.historyChunks.sessionId, sessionId), eq(schema.historyChunks.direction, 'output'), lt(schema.historyChunks.seq, before)))
+        .orderBy(desc(schema.historyChunks.seq)).limit(256).all() as HistoryChunkRow[]
+      if (batch.length === 0) break
+      for (const chunk of batch) {
+        chunks.unshift(chunk)
+        selectedBytes += chunk.dataRaw.length
+        before = Math.min(before, chunk.seq)
+        if (selectedBytes >= maxBytes) break
+      }
+      if (batch.length < 256 || selectedBytes >= maxBytes) break
+    }
     if (!includeInternal) {
       // CRLF so xterm replay advances to column 0 (bare \n leaves the cursor mid-line).
       const filtered = renderHistoryWithoutInternal(chunks, { newline: '\r\n' })
       return filtered.length > maxBytes ? filtered.slice(-maxBytes) : filtered
     }
-    let total = 0
+    let outputTotal = 0
     const parts: string[] = []
     for (let i = chunks.length - 1; i >= 0; i--) {
-      total += chunks[i]!.dataRaw.length
-      if (total > maxBytes) break
+      outputTotal += chunks[i]!.dataRaw.length
+      if (outputTotal > maxBytes) break
       parts.unshift(chunks[i]!.dataRaw)
     }
     return parts.join('')
@@ -631,13 +644,33 @@ class SessionManager {
   ): Promise<void> {
     try {
       const result = await this.fileTransfer.download(session, remotePath, timeoutMs, signal)
-      fs.writeFileSync(outputLocalPath, Buffer.from(result.data))
+      this.writeDownloadAtomically(outputLocalPath, Buffer.from(result.data))
       const meta: Record<string, unknown> = { ...result, data: undefined, output: outputLocalPath }
       this.jobs.settle(job.id, 'DONE', { state: session.state, result: meta })
     } catch (error) {
       this.jobs.settle(job.id, 'FAILED', { state: session.state, error: error instanceof Error ? error.message : String(error) })
     } finally {
       this.transferAborts.delete(job.id)
+    }
+  }
+
+  /** Preserve the existing output-path API while preventing symlink following and partial files. */
+  private writeDownloadAtomically(outputLocalPath: string, data: Buffer): void {
+    const resolved = path.resolve(outputLocalPath)
+    const dir = path.dirname(resolved)
+    fs.mkdirSync(dir, { recursive: true })
+    try {
+      if (fs.lstatSync(resolved).isSymbolicLink()) throw new TransferError('Refusing to overwrite a symbolic link', 409)
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
+    }
+    const temp = `${resolved}.shellink-${crypto.randomBytes(6).toString('hex')}.tmp`
+    try {
+      const fd = fs.openSync(temp, 'wx', 0o600)
+      try { fs.writeFileSync(fd, data); fs.fsyncSync(fd) } finally { fs.closeSync(fd) }
+      fs.renameSync(temp, resolved)
+    } finally {
+      try { fs.unlinkSync(temp) } catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error }
     }
   }
 

@@ -14,6 +14,16 @@ function validateTarget(profile: { connectType: 'ssh' | 'command'; command?: str
   }
 }
 
+function validatePromptRegex(promptRegex: string | null | undefined): void {
+  if (promptRegex == null) return
+  if (promptRegex.length > 2048) {
+    throw new AppError(RpcErrorCode.INVALID_REQUEST, 'promptRegex is too long (maximum 2048 characters)', 400)
+  }
+  try { new RegExp(promptRegex) } catch {
+    throw new AppError(RpcErrorCode.INVALID_REQUEST, 'promptRegex is not a valid regular expression', 400)
+  }
+}
+
 function targetOf(row: ProfileRow): string {
   return row.connectType === 'command' ? (row.command ?? '') : `${row.username}@${row.host}:${row.port}`
 }
@@ -71,6 +81,7 @@ export class ProfileService {
     if (!parsed.success) throw new AppError(RpcErrorCode.INVALID_REQUEST, 'Invalid parameters', 400, parsed.error.flatten())
     const body = parsed.data
     validateTarget(body)
+    validatePromptRegex(body.promptRegex)
     const uniqueId = normalizeUniqueId(body.uniqueId) ?? null
     assertUniqueIdAvailable(uniqueId)
     const id = crypto.randomUUID()
@@ -100,6 +111,7 @@ export class ProfileService {
       username: body.username ?? existing.username,
     }
     validateTarget(merged)
+    validatePromptRegex(body.promptRegex !== undefined ? body.promptRegex : existing.promptRegex)
     const uniqueId = body.uniqueId !== undefined
       ? (normalizeUniqueId(body.uniqueId) ?? null)
       : existing.uniqueId

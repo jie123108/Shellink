@@ -7,6 +7,7 @@ import { sessionService } from '../../src/services/SessionService.js'
 import { webhookService } from '../../src/services/WebhookService.js'
 import { setupWsGateway } from '../../src/ws/gateway.js'
 import { resetDb } from '../helpers/resetDb.js'
+import { wsTickets } from '../../src/ws/tickets.js'
 
 describe('API sendError rethrows unexpected errors', () => {
   let app: FastifyInstance
@@ -112,8 +113,9 @@ describe('WS gateway upgrade handling', () => {
     })
     expect(unauthorizedStatus).toBe(401)
 
+    const ticket = wsTickets.issue('/shellink/ws/unknown', 'evil.example.com')!.ticket
     const unmatchedDestroyed = await new Promise<boolean>((resolve) => {
-      const ws = new WebSocket(`ws://127.0.0.1:${port}/shellink/ws/unknown?token=test-token`, {
+      const ws = new WebSocket(`ws://127.0.0.1:${port}/shellink/ws/unknown`, ['shellink', `shellink-ticket.${ticket}`], {
         headers: { host: 'evil.example.com' },
       })
       ws.once('open', () => resolve(false))

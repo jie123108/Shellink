@@ -1,6 +1,6 @@
 import { computed, ref } from 'vue'
 import { defineStore } from 'pinia'
-import { api, wsUrl, type SessionSummary } from '../api'
+import { api, ApiError, openWebSocket, type SessionSummary } from '../api'
 
 /** Global session list + active count, kept fresh via a single /events WebSocket. */
 export const useSessionsStore = defineStore('sessions', () => {
@@ -9,6 +9,8 @@ export const useSessionsStore = defineStore('sessions', () => {
   const ready = ref(false)
   let ws: WebSocket | null = null
   let started = false
+  let connectionAbort: AbortController | null = null
+  let reconnectTimer: number | undefined
 
   const activeCount = computed(() => sessions.value.filter((s) => s.active).length)
   const activeSessions = computed(() => sessions.value.filter((s) => s.active))
@@ -30,22 +32,34 @@ export const useSessionsStore = defineStore('sessions', () => {
     }
   }
 
-  function connectEvents() {
-    if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) {
+  function scheduleReconnect() {
+    if (!started) return
+    window.clearTimeout(reconnectTimer)
+    reconnectTimer = window.setTimeout(() => { if (started) void connectEvents() }, 2000)
+  }
+
+  async function connectEvents() {
+    if (connectionAbort || (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING))) {
       return
     }
-    ws = new WebSocket(wsUrl('/events'))
-    ws.onmessage = () => {
+    const controller = new AbortController()
+    connectionAbort = controller
+    try {
+      ws = await openWebSocket('/events', controller.signal)
+    } catch (error) {
+      if (!controller.signal.aborted && !(error instanceof ApiError && error.status === 401)) scheduleReconnect()
+      return
+    } finally {
+      if (connectionAbort === controller) connectionAbort = null
+    }
+    const socket = ws
+    socket.onmessage = () => {
       void refresh()
     }
-    ws.onclose = () => {
+    socket.onclose = () => {
+      if (ws !== socket) return
       ws = null
-      // Reconnect after a short delay if the store is still active.
-      if (started) {
-        window.setTimeout(() => {
-          if (started) connectEvents()
-        }, 2000)
-      }
+      scheduleReconnect()
     }
   }
 
@@ -53,11 +67,14 @@ export const useSessionsStore = defineStore('sessions', () => {
     if (started) return
     started = true
     await refresh()
-    connectEvents()
+    if (started) void connectEvents()
   }
 
   function dispose() {
     started = false
+    window.clearTimeout(reconnectTimer)
+    connectionAbort?.abort()
+    connectionAbort = null
     ws?.close()
     ws = null
   }

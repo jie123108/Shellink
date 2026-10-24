@@ -42,6 +42,7 @@ export class Runtime {
       if (!item.active || typeof item.id !== 'string') continue
       sessionManager.get(item.id)?.close('Shellink daemon shut down')
     }
+    sessionManager.flushHistory()
     closeDatabase()
     try { fs.unlinkSync(config.pidPath) } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error

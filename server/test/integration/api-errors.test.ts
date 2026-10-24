@@ -281,10 +281,11 @@ describe('RemoteEdit error scripted paths', () => {
     s.write = (data: string, opts?) => {
       orig(data, opts)
       queueMicrotask(() => {
-        if (data.includes('SP_EDIT_ENGINE')) s.feed('SP_EDIT_ENGINE:sed\n$ ')
+        if (data.includes('SP_EDIT_ENGINE')) { s.feed('SP_EDIT_ENGINE:sed\n$ '); s.forceState('WAITING_INPUT') }
+        else if (data.includes('SP_DEC')) { s.feed('SP_DEC:base64\n$ '); s.forceState('WAITING_INPUT') }
         else if (data.includes('sed ') || data.includes('grep') || data.includes('SP_EDIT')) {
-          s.feed('SP_EDIT:err:not_found:Could not find the exact text\n$ ')
-        } else s.feed('$ ')
+          s.feed('SP_EDIT:err:not_found:Could not find the exact text\n$ '); s.forceState('WAITING_INPUT')
+        } else { s.feed('$ '); s.forceState('WAITING_INPUT') }
       })
     }
 
