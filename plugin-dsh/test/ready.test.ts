@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import type { RpcEvent } from '@shellink/protocol'
 import { SessionNotReadyError } from '../src/errors.js'
 import { awaitWaitingInput } from '../src/ready.js'
@@ -33,6 +33,29 @@ const manual: SessionStateResult = { id: 's1', state: 'WAITING_INPUT', mode: 'MA
 const dead: SessionStateResult = { id: 's1', state: 'DISCONNECTED', mode: 'AUTO', active: false }
 
 describe('awaitWaitingInput', () => {
+  it('does no RPC work when already aborted', async () => {
+    const client = mockClient([waiting])
+    const request = vi.spyOn(client, 'request')
+    await expect(awaitWaitingInput({
+      client, sessionId: 's1', timeoutMs: 1000, signal: AbortSignal.abort(),
+    })).rejects.toThrow(/aborted/)
+    expect(request).not.toHaveBeenCalled()
+  })
+
+  it('releases its subscription when cancelled while waiting for a prompt', async () => {
+    const controller = new AbortController()
+    const unsubscribe = vi.fn(async () => undefined)
+    const client = mockClient([connecting])
+    client.subscribe = async () => {
+      queueMicrotask(() => controller.abort())
+      return { subscriptionId: 'sub', initial: {}, detach: () => undefined, unsubscribe }
+    }
+    await expect(awaitWaitingInput({
+      client, sessionId: 's1', timeoutMs: 1000, signal: controller.signal,
+    })).rejects.toThrow(/aborted/)
+    expect(unsubscribe).toHaveBeenCalledOnce()
+  })
+
   it('returns immediately when already ready', async () => {
     const result = await awaitWaitingInput({ client: mockClient([waiting]), sessionId: 's1', timeoutMs: 1000 })
     expect(result.state).toBe('WAITING_INPUT')

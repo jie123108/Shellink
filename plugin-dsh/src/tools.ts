@@ -5,9 +5,10 @@
 
 import type { Context } from '@deepseek-ai/cordis'
 import type { ToolRunContext } from '@deepseek-ai/dsh-tools'
-import type { JsonValue } from '@deepseek-ai/dsh-tools'
+import type { InferValue } from '@deepseek-ai/dsh-tools'
 import { defineTool } from '@deepseek-ai/dsh-tools'
 import { ApprovalGate } from './approval.js'
+import { startBackgroundJob } from './harnessJobs.js'
 import { formatRpcError } from './errors.js'
 import { waitForDaemonJob } from './jobs.js'
 import { SHELLINK_PROMPT } from './prompt.js'
@@ -47,37 +48,30 @@ function json(value: unknown): string {
   return JSON.stringify(value, null, 2)
 }
 
-function jsonObject(value: object): Record<string, JsonValue> {
-  return value as Record<string, JsonValue>
+function jsonObject(value: object): InferValue<typeof OPAQUE_OBJECT> {
+  return value as InferValue<typeof OPAQUE_OBJECT>
 }
 
 function asError(error: unknown): never {
   throw new Error(formatRpcError(error))
 }
 
-async function runStartedJob(
+async function runJob(
   ctx: Context,
   exec: ToolRunContext,
   background: boolean | undefined,
   label: string,
-  start: { jobId: string; startSeq: number },
+  startJob: (signal: AbortSignal) => Promise<ExecStartResult | DaemonJobSnapshot>,
 ): Promise<
   | { kind: 'background'; jobId: string }
   | { kind: 'foreground'; jobId: string; status: string; output: string; error: string | null }
 > {
   if (background === true) {
-    const jobs = ctx.get('jobs')
-    if (jobs === undefined) {
-      throw new Error('background jobs unavailable: load @deepseek-ai/dsh-jobs and @deepseek-ai/dsh-tool-jobs')
-    }
-    const id = jobs.start({
-      kind: 'shellink',
-      label,
-      ...exec.agent ? { owner: exec.agent } : {},
-      run: () => ctx.shellink.pollJob(start.jobId, start.startSeq),
-    })
-    return { kind: 'background', jobId: String(id) }
+    const id = startBackgroundJob(ctx, exec, label, async signal => jobStartOf(await startJob(signal)))
+    return { kind: 'background', jobId: id }
   }
+  exec.signal.throwIfAborted()
+  const start = jobStartOf(await startJob(exec.signal))
   const result = await waitForDaemonJob(await ctx.shellink.ensureClient(), start.jobId, start.startSeq, exec.signal)
   return {
     kind: 'foreground',
@@ -412,8 +406,8 @@ export function apply(ctx: Context): void {
     async execute(args, exec) {
       try {
         await gate.command(exec, args.session_id, args.command, 'shellink_session_exec')
-        const start = await service.execStart(args.session_id, args.command, args.timeout_ms)
-        return await runStartedJob(ctx, exec, args.run_in_background, args.command, jobStartOf(start))
+        return await runJob(ctx, exec, args.run_in_background, args.command,
+          signal => service.execStart(args.session_id, args.command, args.timeout_ms, signal))
       } catch (error) { asError(error) }
     },
     presentCall: args => ({ card: 'generic', title: 'Shellink exec', kind: 'execute', rawInput: args.command }),
@@ -492,8 +486,8 @@ export function apply(ctx: Context): void {
         }
         const data = await ctx.fs.readBytes(target, exec.signal, max)
         if (data.byteLength > max) throw new Error(`file is ${data.byteLength} bytes; uploadMaxBytes is ${max}`)
-        const start = await service.uploadStart(args.session_id, args.remote_path, data)
-        return await runStartedJob(ctx, exec, args.run_in_background, `upload ${args.remote_path}`, jobStartOf(start))
+        return await runJob(ctx, exec, args.run_in_background, `upload ${args.remote_path}`,
+          signal => service.uploadStart(args.session_id, args.remote_path, data, signal))
       } catch (error) { asError(error) }
     },
     presentCall: args => ({ card: 'generic', title: 'Shellink upload', kind: 'execute', rawInput: args.remote_path }),
@@ -525,8 +519,8 @@ export function apply(ctx: Context): void {
         await gate.remoteRead(exec, args.session_id, args.remote_path)
         const target = await ctx.fs.resolve(args.local_path, { signal: exec.signal })
         const output = ctx.fs.processPath(target)
-        const start = await service.downloadStart(args.session_id, args.remote_path, output)
-        return await runStartedJob(ctx, exec, args.run_in_background, `download ${args.remote_path}`, jobStartOf(start))
+        return await runJob(ctx, exec, args.run_in_background, `download ${args.remote_path}`,
+          signal => service.downloadStart(args.session_id, args.remote_path, output, signal))
       } catch (error) { asError(error) }
     },
     presentCall: args => ({ card: 'generic', title: 'Shellink download', kind: 'execute', rawInput: args.remote_path }),
@@ -569,12 +563,13 @@ export function apply(ctx: Context): void {
       try {
         if (args.edits.length === 0) throw new Error('edits must contain at least one replacement')
         await gate.remoteWrite(exec, args.session_id, args.path, 'edit')
-        const start = await service.editStart(
-          args.session_id,
-          args.path,
-          args.edits.map(edit => ({ oldText: edit.old_text, newText: edit.new_text })),
-        )
-        return await runStartedJob(ctx, exec, args.run_in_background, `edit ${args.path}`, jobStartOf(start))
+        return await runJob(ctx, exec, args.run_in_background, `edit ${args.path}`,
+          signal => service.editStart(
+            args.session_id,
+            args.path,
+            args.edits.map(edit => ({ oldText: edit.old_text, newText: edit.new_text })),
+            signal,
+          ))
       } catch (error) { asError(error) }
     },
     presentCall: args => ({ card: 'generic', title: 'Shellink edit', kind: 'execute', rawInput: args.path }),

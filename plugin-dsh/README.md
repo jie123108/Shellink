@@ -25,7 +25,7 @@ Download writes bytes through the daemon after the plugin checks the local path 
 
 ## Install
 
-Requires a running or installable `shellink` CLI on `PATH`, and DeepSeek Harness `0.1.1-rc.2` (`next` dist-tag on most `@deepseek-ai/dsh-*` packages).
+Requires a running or installable `shellink` CLI on `PATH`. Requires DeepSeek Harness `^0.2.1-rc.3`; development and integration tests use `0.2.1-rc.3`. The bundle declares this range in `engines.dsh` and its service peers. Use a consistent set of Harness package versions. Harness `0.2.1-rc.3` itself requires Node.js `>=24.9.0`.
 
 From a published package:
 
@@ -38,23 +38,23 @@ From this checkout (after `npm install && npm run build --workspace=plugin-dsh`)
 If `dsh` is on PATH (published CLI):
 
 ```sh
-dsh plugin --profile web add .
+dsh plugin --profile web add /path/to/Shellink/plugin-dsh
 ```
 
-If you run DeepSeek Harness from a source checkout, there is no global `dsh` binary. Run `pnpm dsh` from that repo and pass this package as an absolute path (`.` would mean the harness root). Profile directories are pnpm workspaces, so `add` needs `-w`:
+If you run DeepSeek Harness from a source checkout, there is no global `dsh` binary. Run `pnpm dsh` from that repo and pass this package as an absolute path (`.` would mean the harness root):
 
 ```sh
 cd /path/to/deepseek-harness
-pnpm dsh plugin --profile web add -w /path/to/Shellink/plugin-dsh
+pnpm dsh plugin --profile web add /path/to/Shellink/plugin-dsh
 ```
 
 Restart the profile after adding a bundle. Confirm the rows landed:
 
 ```sh
 # published CLI
-dsh web --dump-config
+dsh --profile web --dump-config
 # source checkout
-pnpm dsh web --dump-config
+pnpm dsh --profile web --dump-config
 ```
 
 You should see `id: shellink` and `id: shellink-tools`.
@@ -97,4 +97,8 @@ Set `profileWrites: false` to keep list/get only. Invalid `approval.*Patterns` r
 
 `shellink_profile_list` / `get` / `create` / `update` / `delete`, `shellink_session_list` / `open` / `state` / `history` / `input` / `exec` / `mode` / `close`, `shellink_session_upload` / `download` / `edit`.
 
-Long `exec` / transfer / edit calls take `run_in_background`. Collect them with the harness `job_output` / `job_kill` tools.
+Long `exec` / transfer / edit calls take `run_in_background`. Collect them with the harness `job_output` / `job_kill` tools. Custom profiles must compose `@deepseek-ai/dsh-jobs-local` and `@deepseek-ai/dsh-tool-jobs`; loading the abstract `dsh-jobs` package alone does not provide a registry. Shipped profiles already compose these services.
+
+The registry admits a background task before any remote operation starts. Startup failures are reported on that task. Harness receives the owner Session ID, creating tool-call identity, and incremental output through its bounded output ring. Once published, a task is cancelled by `job_kill`, owner disposal, or registry teardown; cancelling the outer tool call leaves it running. Foreground operations observe the tool signal while waiting for readiness and job completion.
+
+Tool names, arguments, canonical results, and the Shellink Unix-socket protocol are unchanged. The removed `dsh-invariants` package is no longer required. Native/PTC executor selection remains the host profile's responsibility; this bundle adds no executor or approval-service rows.

@@ -2,35 +2,42 @@ import { DAEMON_JOB_SETTLED, type DaemonJobSnapshot, type ExecStatusResult, type
 
 export interface JobPollHooks {
   cancel(reason?: string): void
-  done: Promise<{ status: 'completed' | 'killed' | 'failed'; detail?: string; output?: string }>
-  readOutput(): string
+  done: Promise<{ status: 'completed' | 'killed' | 'failed'; detail?: string }>
 }
 
-/** Poll `sessions.execStatus` until the daemon job settles. TIMED_OUT is not settled. */
-export function pollDaemonJob(client: RpcClient, jobId: string, startSeq: number, waitMs = 20_000): JobPollHooks {
+/** Poll until settlement and stream output; RPC failures reject. TIMED_OUT is not settled. */
+export function pollDaemonJob(client: RpcClient, jobId: string, startSeq: number, onOutput: (text: string) => void, waitMs = 20_000): JobPollHooks {
   let cursor = startSeq
-  let buffer = ''
   let canceled = false
+  let finished = false
+  let cancellation: Promise<unknown> | undefined
 
   const done = (async () => {
     while (!canceled) {
       const status = await client.request<ExecStatusResult>('sessions.execStatus', { jobId, since: cursor, waitMs })
-      if (status.output) buffer += status.output
+      if (status.output) {
+        onOutput(status.output)
+      }
       cursor = status.cursor
       if (status.done || DAEMON_JOB_SETTLED.has(status.job.status)) {
-        return outcomeOf(status.job, buffer)
+        return outcomeOf(status.job)
       }
     }
-    return { status: 'killed' as const, output: buffer }
-  })()
+    return { status: 'killed' as const }
+  })().finally(async () => {
+    // A pending cancellation RPC is still owned work even if polling won the race.
+    try { await cancellation } finally { finished = true }
+  })
 
   return {
     cancel: () => {
+      if (canceled || finished) return
       canceled = true
-      void client.request('sessions.execCancel', { jobId }).catch(() => undefined)
+      cancellation = client.request('sessions.execCancel', { jobId })
+      // The poller's done promise reports this failure after both requests settle.
+      void cancellation.catch(() => undefined)
     },
     done,
-    readOutput: () => buffer,
   }
 }
 
@@ -41,20 +48,22 @@ export async function waitForDaemonJob(
   startSeq: number,
   signal?: AbortSignal,
 ): Promise<{ job: DaemonJobSnapshot; output: string }> {
-  const hooks = pollDaemonJob(client, jobId, startSeq)
+  let output = ''
+  const hooks = pollDaemonJob(client, jobId, startSeq, text => { output += text })
   const abort = () => hooks.cancel('aborted')
   signal?.addEventListener('abort', abort, { once: true })
+  if (signal?.aborted) abort()
   try {
     await hooks.done
     const last = await client.request<ExecStatusResult>('sessions.execStatus', { jobId, since: 0, waitMs: 0 })
-    return { job: last.job, output: hooks.readOutput() || last.output }
+    return { job: last.job, output: output || last.output }
   } finally {
     signal?.removeEventListener('abort', abort)
   }
 }
 
-function outcomeOf(job: DaemonJobSnapshot, output: string): { status: 'completed' | 'killed' | 'failed'; detail?: string; output?: string } {
-  if (job.status === 'DONE') return { status: 'completed', output }
-  if (job.status === 'CANCELED') return { status: 'killed', output }
-  return { status: 'failed', detail: job.error ?? job.status, output }
+function outcomeOf(job: DaemonJobSnapshot): { status: 'completed' | 'killed' | 'failed'; detail?: string } {
+  if (job.status === 'DONE') return { status: 'completed' }
+  if (job.status === 'CANCELED') return { status: 'killed' }
+  return { status: 'failed', detail: job.error ?? job.status }
 }

@@ -193,9 +193,9 @@ describe('ShellinkService', () => {
     const client = fakeClient()
     ensureDaemon.mockResolvedValue(client)
     const { service } = makeService()
-    expect(() => service.pollJob('job1', 1)).toThrow(/not connected/)
+    expect(() => service.pollJob('job1', 1, () => undefined)).toThrow(/not connected/)
     await service.ensureClient()
-    const hooks = service.pollJob('job1', 1)
+    const hooks = service.pollJob('job1', 1, () => undefined)
     expect((await hooks.done).status).toBe('completed')
   })
 

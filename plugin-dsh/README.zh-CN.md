@@ -25,7 +25,7 @@ download 会先用 `ctx.fs.resolve` 校验本地路径，再由 daemon 落盘。
 
 ## 安装
 
-需要 `PATH` 上有 `shellink` CLI，以及 DeepSeek Harness `0.1.1-rc.2`（多数 `@deepseek-ai/dsh-*` 包的 `next` dist-tag）。
+需要 `PATH` 上有可运行或可安装的 `shellink` CLI。要求 DeepSeek Harness `^0.2.1-rc.3`；开发依赖与集成测试使用 `0.2.1-rc.3`。Bundle 在 `engines.dsh` 和服务 peer 中声明相同范围，Harness 各包应使用一致的版本。Harness `0.2.1-rc.3` 自身要求 Node.js `>=24.9.0`。
 
 已发布包：
 
@@ -38,23 +38,23 @@ dsh plugin --profile web add shellink-dsh
 已安装全局 `dsh`：
 
 ```sh
-dsh plugin --profile web add .
+dsh plugin --profile web add /path/to/Shellink/plugin-dsh
 ```
 
-从 DeepSeek Harness **源码仓库**跑时，PATH 上没有 `dsh`，要在那个仓库里用 `pnpm dsh`，并把本包写成绝对路径（`.` 会变成 harness 根目录）。profile 目录是 pnpm workspace，`add` 需要 `-w`：
+从 DeepSeek Harness **源码仓库**跑时，PATH 上没有 `dsh`，要在那个仓库里用 `pnpm dsh`，并把本包写成绝对路径（`.` 会变成 harness 根目录）：
 
 ```sh
 cd /path/to/deepseek-harness
-pnpm dsh plugin --profile web add -w /path/to/Shellink/plugin-dsh
+pnpm dsh plugin --profile web add /path/to/Shellink/plugin-dsh
 ```
 
 添加 Bundle 后必须重启 profile。确认配置树：
 
 ```sh
 # 全局 CLI
-dsh web --dump-config
+dsh --profile web --dump-config
 # 源码仓库
-pnpm dsh web --dump-config
+pnpm dsh --profile web --dump-config
 ```
 
 应能看到 `id: shellink` 与 `id: shellink-tools`。
@@ -97,4 +97,8 @@ pnpm dsh web --dump-config
 
 `shellink_profile_*`、`shellink_session_*`（list / open / state / history / input / exec / mode / close）、以及 upload / download / edit。
 
-长任务用 `run_in_background`，再用 harness 自带的 `job_output` / `job_kill` 收割或取消。
+长任务用 `run_in_background`，再用 harness 自带的 `job_output` / `job_kill` 收集或取消。自定义 profile 必须组合 `@deepseek-ai/dsh-jobs-local` 和 `@deepseek-ai/dsh-tool-jobs`；只加载抽象包 `dsh-jobs` 不会提供可用注册表。官方 profile 已组合这些服务。
+
+后台任务先通过注册表准入，再启动远程操作；启动失败记录为该任务的失败状态。Harness 使用 owner Session ID、创建任务的工具调用标识，并把增量输出送入有界输出环。任务发布后，由 `job_kill`、owner 销毁或注册表卸载负责取消；取消外层工具调用不会终止已发布任务。前台操作在等待会话就绪和任务完成时遵守工具取消信号。
+
+工具名、参数、规范返回值和 Shellink Unix socket 协议保持不变。插件不再依赖已移除的 `dsh-invariants`。Native/PTC executor 由宿主 profile 选择，Bundle 不额外插入 executor 或审批服务配置行。

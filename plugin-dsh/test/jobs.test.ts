@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import { pollDaemonJob, waitForDaemonJob } from '../src/jobs.js'
 import type { DaemonJobSnapshot, ExecStatusResult, RpcClient } from '../src/types.js'
 
@@ -43,21 +43,22 @@ describe('pollDaemonJob', () => {
       { job: job('TIMED_OUT'), output: 'partial\n', cursor: 2, done: false },
       { job: job('DONE'), output: 'rest\n', cursor: 3, done: true },
     ])
-    const hooks = pollDaemonJob(client, 'job1', 1, 1)
+    const chunks: string[] = []
+    const hooks = pollDaemonJob(client, 'job1', 1, text => { chunks.push(text) }, 1)
     const result = await hooks.done
     expect(result.status).toBe('completed')
-    expect(result.output).toBe('partial\nrest\n')
+    expect(chunks).toEqual(['partial\n', 'rest\n'])
   })
 
   it('maps CANCELED to killed and FAILED to failed', async () => {
     const canceled = pollDaemonJob(mockStatusClient([
       { job: job('CANCELED'), output: '', cursor: 1, done: true },
-    ]), 'job1', 1, 1)
+    ]), 'job1', 1, () => undefined, 1)
     expect((await canceled.done).status).toBe('killed')
 
     const failed = pollDaemonJob(mockStatusClient([
       { job: job('FAILED'), output: '', cursor: 1, done: true },
-    ]), 'job1', 1, 1)
+    ]), 'job1', 1, () => undefined, 1)
     expect(await failed.done).toMatchObject({ status: 'failed', detail: 'boom' })
   })
 
@@ -74,10 +75,60 @@ describe('pollDaemonJob', () => {
       subscribe: async () => { throw new Error('unused') },
       close: () => undefined,
     }
-    const hooks = pollDaemonJob(client, 'job1', 1, 5)
+    const hooks = pollDaemonJob(client, 'job1', 1, () => undefined, 5)
     hooks.cancel()
     expect((await hooks.done).status).toBe('killed')
     expect(canceled).toBe(true)
+  })
+
+  it('pushes output to the ring without retaining a second copy', async () => {
+    const append = vi.fn()
+    const hooks = pollDaemonJob(mockStatusClient([
+      { job: job('RUNNING'), output: 'first', cursor: 2, done: false },
+      { job: job('DONE'), output: 'last', cursor: 3, done: true },
+    ]), 'job1', 1, append, 1)
+    expect(await hooks.done).toEqual({ status: 'completed' })
+    expect(append.mock.calls).toEqual([['first'], ['last']])
+  })
+
+  it('propagates RPC failures to the foreground caller or background adapter', async () => {
+    const client = mockStatusClient([])
+    client.request = async () => { throw new Error('socket disconnected') }
+    const hooks = pollDaemonJob(client, 'job1', 1, () => undefined, 1)
+    await expect(hooks.done).rejects.toThrow('socket disconnected')
+  })
+
+  it('waits for the cancellation RPC and sends it only once', async () => {
+    let ack!: () => void
+    const request = vi.fn(async (method: string) => {
+      if (method === 'sessions.execCancel') await new Promise<void>(resolve => { ack = resolve })
+      return { job: job('RUNNING'), output: '', cursor: 1, done: false }
+    })
+    const client = { request } as unknown as RpcClient
+    const hooks = pollDaemonJob(client, 'job1', 1, () => undefined, 1)
+    hooks.cancel()
+    hooks.cancel()
+    let finished = false
+    void hooks.done.then(() => { finished = true })
+    await Promise.resolve()
+    expect(finished).toBe(false)
+    ack()
+    expect(await hooks.done).toMatchObject({ status: 'killed' })
+    expect(request.mock.calls.filter(([method]) => method === 'sessions.execCancel')).toHaveLength(1)
+    hooks.cancel()
+    expect(request.mock.calls.filter(([method]) => method === 'sessions.execCancel')).toHaveLength(1)
+  })
+
+  it('reports cancellation RPC failures without leaving a rejected promise', async () => {
+    const client = mockStatusClient([{ job: job('RUNNING'), output: '', cursor: 1, done: false }])
+    const request = client.request
+    client.request = async (method, ...args) => {
+      if (method === 'sessions.execCancel') throw new Error('cancel failed')
+      return request(method, ...args)
+    }
+    const hooks = pollDaemonJob(client, 'job1', 1, () => undefined, 1)
+    hooks.cancel()
+    await expect(hooks.done).rejects.toThrow('cancel failed')
   })
 })
 
@@ -103,7 +154,7 @@ describe('waitForDaemonJob', () => {
   it('uses the job status as the failed detail when error is missing', async () => {
     const failed = pollDaemonJob(mockStatusClient([
       { job: { ...job('FAILED'), error: null }, output: '', cursor: 1, done: true },
-    ]), 'job1', 1, 1)
+    ]), 'job1', 1, () => undefined, 1)
     expect(await failed.done).toMatchObject({ status: 'failed', detail: 'FAILED' })
   })
 
@@ -116,5 +167,14 @@ describe('waitForDaemonJob', () => {
     ac.abort()
     const result = await pending
     expect(result.job.status).toBe('RUNNING')
+  })
+
+  it('cancels an already-started job when the signal was aborted before waiting', async () => {
+    const client = mockStatusClient([
+      { job: job('RUNNING'), output: '', cursor: 1, done: false },
+    ])
+    const request = vi.spyOn(client, 'request')
+    await waitForDaemonJob(client, 'job1', 1, AbortSignal.abort())
+    expect(request).toHaveBeenCalledWith('sessions.execCancel', { jobId: 'job1' })
   })
 })

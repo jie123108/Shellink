@@ -6,6 +6,8 @@ import { Config } from '../src/config.js'
 import { SessionTargetCache } from '../src/tier.js'
 import type { DaemonJobSnapshot, ExecStartResult, HistoryResult, PublicProfile, SessionCreateResult, SessionRow, SessionStateResult } from '../src/types.js'
 import type { RpcClient } from '../src/types.js'
+import { pollDaemonJob } from '../src/jobs.js'
+import type { JobHooks, JobSpec } from '@deepseek-ai/dsh-jobs'
 
 interface RegisteredTool {
   name: string
@@ -21,7 +23,7 @@ interface Harness {
   ctx: Context
   tools: Map<string, RegisteredTool>
   calls: { method: string; args: unknown[] }[]
-  jobStarts: Array<{ label: string; owner?: unknown; run: () => unknown }>
+  jobStarts: Array<{ label: string; owner?: JobSpec['owner']; hooks: JobHooks; output: string[] }>
 }
 
 function profile(id = 'p1'): PublicProfile {
@@ -102,6 +104,7 @@ function harness(options: {
   fileSize?: number
   fileBytes?: Uint8Array
   fail?: string
+  rejectJob?: boolean
 } = {}): Harness {
   const tools = new Map<string, RegisteredTool>()
   const calls: Harness['calls'] = []
@@ -123,7 +126,7 @@ function harness(options: {
       settings,
       sessionTargets: new SessionTargetCache(),
       ensureClient: async () => mockRpc(),
-      pollJob: async () => ({ status: 'completed', output: 'bg' }),
+      pollJob: (id: string, since: number, onOutput: (text: string) => void) => pollDaemonJob(mockRpc(), id, since, onOutput, 1),
       listProfiles: async (query?: string) => record('listProfiles', [profile()], query),
       getProfile: async (id: string) => record('getProfile', profile(id), id),
       createProfile: async (input: unknown) => record('createProfile', profile(), input),
@@ -193,8 +196,15 @@ function harness(options: {
       }
       if (name === 'jobs' && options.jobs) {
         return {
-          start: (spec: { label: string; owner?: unknown; run: () => unknown }) => {
-            jobStarts.push(spec)
+          start: (spec: JobSpec) => {
+            if (options.rejectJob) throw new Error('no job controller')
+            const output: string[] = []
+            const hooks = spec.run({
+              id: 'shellink-99' as Parameters<JobSpec['run']>[0]['id'],
+              append: text => { output.push(text) },
+              updateProgress: () => undefined,
+            })
+            jobStarts.push({ label: spec.label, owner: spec.owner, hooks, output })
             return 99
           },
         }
@@ -353,8 +363,9 @@ describe('tool execute paths', () => {
     })
     expect(started).toEqual({ kind: 'background', jobId: '99' })
     expect(jobStarts[0]?.label).toBe('sleep 10')
-    expect(jobStarts[0]?.owner).toEqual({ id: 'agent-1' })
-    await jobStarts[0]?.run()
+    expect(jobStarts[0]?.owner).toBe('agent-1')
+    expect((await jobStarts[0]?.hooks.done)?.status).toBe('completed')
+    expect(jobStarts[0]?.output).toEqual(['ok\n'])
     const noAgent = await run(tools, 'shellink_session_exec', {
       session_id: 's1',
       command: 'sleep 11',
@@ -365,12 +376,37 @@ describe('tool execute paths', () => {
   })
 
   it('rejects background work when jobs is not composed', async () => {
-    const { tools } = harness()
+    const { tools, calls } = harness()
     await expect(run(tools, 'shellink_session_exec', {
       session_id: 's1',
       command: 'sleep 10',
       run_in_background: true,
     })).rejects.toThrow(/background jobs unavailable/)
+    expect(calls.some(c => c.method === 'execStart')).toBe(false)
+  })
+
+  it.each([
+    ['exec', { command: 'uname' }, 'execStart'],
+    ['upload', { local_path: '/tmp/a', remote_path: '/tmp/b' }, 'uploadStart'],
+    ['download', { remote_path: '/tmp/b', local_path: '/tmp/out' }, 'downloadStart'],
+    ['edit', { path: '/tmp/b', edits: [{ old_text: 'a', new_text: 'b' }] }, 'editStart'],
+  ] as const)('does not start remote %s when the registry rejects admission', async (kind, args, method) => {
+    const { tools, calls } = harness({ jobs: true, rejectJob: true })
+    await expect(run(tools, `shellink_session_${kind}`, {
+      session_id: 's1', ...args, run_in_background: true,
+    })).rejects.toThrow(/no job controller/)
+    expect(calls.some(c => c.method === method)).toBe(false)
+  })
+
+  it('rejects pre-aborted work without starting a remote command', async () => {
+    const { tools, calls } = harness({ jobs: true })
+    const exec = { ...fakeExec(), signal: AbortSignal.abort() }
+    for (const run_in_background of [false, true]) {
+      await expect(run(tools, 'shellink_session_exec', {
+        session_id: 's1', command: 'uname', run_in_background,
+      }, exec)).rejects.toThrow(/aborted/)
+    }
+    expect(calls.some(c => c.method === 'execStart')).toBe(false)
   })
 
   it('uploads, downloads, and edits through the job helper', async () => {

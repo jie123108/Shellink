@@ -97,12 +97,14 @@ export class ShellinkService extends Service {
     }
   }
 
-  async awaitReady(sessionId: string): Promise<SessionStateResult> {
+  async awaitReady(sessionId: string, signal?: AbortSignal): Promise<SessionStateResult> {
+    signal?.throwIfAborted()
     const client = await this.ensureClient()
     return awaitWaitingInput({
       client,
       sessionId,
       timeoutMs: this.settings.waitReadyTimeoutMs,
+      signal,
     })
   }
 
@@ -155,13 +157,14 @@ export class ShellinkService extends Service {
     return api.sessionInput(await this.ensureClient(), id, text, appendNewline)
   }
 
-  async execStart(id: string, command: string, timeoutMs?: number): Promise<ExecStartResult> {
-    await this.awaitReady(id)
+  async execStart(id: string, command: string, timeoutMs?: number, signal?: AbortSignal): Promise<ExecStartResult> {
+    await this.awaitReady(id, signal)
+    signal?.throwIfAborted()
     return api.sessionExecStart(await this.ensureClient(), id, command, timeoutMs ?? this.settings.execDefaultTimeoutMs)
   }
 
   async execForeground(id: string, command: string, timeoutMs?: number, signal?: AbortSignal): Promise<{ jobId: string; status: string; output: string; error: string | null }> {
-    const start = await this.execStart(id, command, timeoutMs)
+    const start = await this.execStart(id, command, timeoutMs, signal)
     const result = await waitForDaemonJob(await this.ensureClient(), start.jobId, start.startSeq, signal)
     return {
       jobId: result.job.id,
@@ -171,23 +174,26 @@ export class ShellinkService extends Service {
     }
   }
 
-  pollJob(jobId: string, startSeq: number) {
+  pollJob(jobId: string, startSeq: number, onOutput: (text: string) => void) {
     if (!this.client) throw new Error('not connected to the shellink daemon')
-    return pollDaemonJob(this.client, jobId, startSeq)
+    return pollDaemonJob(this.client, jobId, startSeq, onOutput)
   }
 
-  async uploadStart(id: string, remotePath: string, data: Uint8Array): Promise<DaemonJobSnapshot> {
-    await this.awaitReady(id)
+  async uploadStart(id: string, remotePath: string, data: Uint8Array, signal?: AbortSignal): Promise<DaemonJobSnapshot> {
+    await this.awaitReady(id, signal)
+    signal?.throwIfAborted()
     return api.sessionUploadStart(await this.ensureClient(), id, remotePath, data)
   }
 
-  async downloadStart(id: string, remotePath: string, output: string): Promise<DaemonJobSnapshot> {
-    await this.awaitReady(id)
+  async downloadStart(id: string, remotePath: string, output: string, signal?: AbortSignal): Promise<DaemonJobSnapshot> {
+    await this.awaitReady(id, signal)
+    signal?.throwIfAborted()
     return api.sessionDownloadStart(await this.ensureClient(), id, remotePath, output)
   }
 
-  async editStart(id: string, remotePath: string, edits: Array<{ oldText: string; newText: string }>): Promise<DaemonJobSnapshot> {
-    await this.awaitReady(id)
+  async editStart(id: string, remotePath: string, edits: Array<{ oldText: string; newText: string }>, signal?: AbortSignal): Promise<DaemonJobSnapshot> {
+    await this.awaitReady(id, signal)
+    signal?.throwIfAborted()
     return api.sessionEditStart(await this.ensureClient(), id, remotePath, edits)
   }
 
