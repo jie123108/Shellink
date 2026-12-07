@@ -24,6 +24,24 @@ The GitHub Release body is generated from the matching section in this file
 
 ### Removed
 
+## [0.2.5] - 2026-12-08
+
+If the Unix socket or its directory disappears, the running daemon checks the path once a second and restores it. CLI clients can reconnect to the same daemon, and active SSH and `expect` sessions keep running.
+
+### Fixed
+
+- Concurrent CLI starts can no longer take over the same session database while the socket is missing. A failed startup due to a busy HTTP port leaves active session records intact.
+- A socket probe that times out or encounters a permissions error preserves the existing socket. The CLI now reports socket permission errors directly.
+- The daemon flushes buffered terminal history during graceful shutdown. Remote edits can now use Python 3 or `xxd` to decode their payload on hosts that lack OpenSSL and `base64`.
+- Webhook delivery retries transient failures and limits concurrent requests to slow receivers.
+
+### Upgrade notes
+
+- Finish active sessions before upgrading from 0.2.4. The upgrade restarts the daemon. Automatic socket recovery takes effect once 0.2.5 is running.
+- Custom WebSocket clients using `?token=` must migrate to single-use tickets. Call `POST /shellink/api/auth/ws-ticket` with the target WebSocket path, then connect using the `shellink` and `shellink-ticket.<ticket>` subprotocols within 30 seconds. The bundled Web UI handles this automatically.
+- Deployments that bind HTTP to a non-loopback address must set an explicit, non-default `SHELLINK_TOKEN`. For browser clients hosted on another origin, list that origin in `SHELLINK_CORS_ORIGINS`.
+- The optional `shellink-dsh` plugin now targets DeepSeek Harness `^0.2.1-rc.3`. Background commands, transfers, and edits stream output through `job_output` and support cancellation with `job_kill`. Custom Harness profiles running background jobs need both `@deepseek-ai/dsh-jobs-local` and `@deepseek-ai/dsh-tool-jobs`.
+
 ## [0.2.4] - 2026-08-22
 
 ### Added

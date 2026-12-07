@@ -3,7 +3,7 @@ import fs from 'node:fs'
 import net from 'node:net'
 import os from 'node:os'
 import path from 'node:path'
-import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { FrameDecoder, FrameKind, PROTOCOL_VERSION, encodeFrame } from '@shellink/protocol'
 import { SocketClient } from '../../../cli/src/SocketClient.js'
 import { config } from '../../src/config.js'
@@ -30,6 +30,27 @@ describe('Unix socket RPC', () => {
     const listed = await client.request<any[]>('profiles.list', { q: 'BIN/SH' })
     expect(listed.map((item) => item.id)).toContain(created.id)
     client.close()
+  })
+
+  it('restores an unlinked socket while existing clients and their sessions keep working', async () => {
+    const original = new SocketClient(config.socketPath)
+    const reconnected = new SocketClient(config.socketPath)
+    await original.connect()
+    try {
+      const profile = await original.request<{ id: string }>('profiles.create', { name: 'recovery', connectType: 'command', command: '/bin/sh' })
+      const session = await original.request<{ id: string }>('sessions.create', { profileId: profile.id })
+      fs.unlinkSync(config.socketPath)
+      await vi.waitFor(() => expect(fs.existsSync(config.socketPath)).toBe(true), { timeout: 5000 })
+      expect(fs.statSync(config.socketPath).mode & 0o777).toBe(0o600)
+      await reconnected.connect()
+      for (const client of [original, reconnected]) {
+        expect(await client.request('sessions.state', { id: session.id })).toMatchObject({ active: true })
+      }
+      await reconnected.request('sessions.close', { id: session.id })
+    } finally {
+      original.close()
+      reconnected.close()
+    }
   })
 
   it('pushes subscribed session events', async () => {
@@ -130,6 +151,42 @@ describe('ShellinkSocketServer error paths', () => {
     } finally {
       await first.close()
     }
+  })
+
+  it.each(['EACCES', 'timeout'])('preserves the socket after an inconclusive probe (%s)', async (failure) => {
+    const first = new ShellinkSocketServer(() => {})
+    await first.listen()
+    const before = fs.statSync(config.socketPath)
+    const probe = new net.Socket()
+    const connect = vi.spyOn(net, 'createConnection').mockReturnValueOnce(probe)
+    try {
+      const attempt = new ShellinkSocketServer(() => {}).listen()
+      if (failure === 'timeout') probe.emit('timeout')
+      else probe.destroy(Object.assign(new Error('permission denied'), { code: failure }))
+      await expect(attempt).rejects.toThrow(failure === 'timeout' ? /Timed out/ : /permission denied/)
+      expect(fs.statSync(config.socketPath).ino).toBe(before.ino)
+    } finally {
+      connect.mockRestore()
+      await first.close()
+    }
+  })
+
+  it('leaves a replacement at the public path alone during recovery and shutdown', async () => {
+    const server = new ShellinkSocketServer(() => {})
+    await server.listen()
+    fs.unlinkSync(config.socketPath)
+    fs.writeFileSync(config.socketPath, 'replacement')
+    const warning = vi.spyOn(console, 'warn').mockImplementation(() => {})
+    try {
+      await vi.waitFor(() => expect(warning).toHaveBeenCalledWith(
+        '[Shellink] Unix socket recovery:', expect.stringContaining(config.socketPath),
+      ), { timeout: 5000 })
+    } finally {
+      await server.close()
+      warning.mockRestore()
+    }
+    expect(fs.readFileSync(config.socketPath, 'utf8')).toBe('replacement')
+    fs.unlinkSync(config.socketPath)
   })
 
   it('destroys the client socket when the write queue is exceeded', async () => {

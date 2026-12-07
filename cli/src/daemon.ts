@@ -22,7 +22,15 @@ function selfCommand(): { command: string; args: string[] } {
 
 export async function connectDaemon(): Promise<SocketClient | null> {
   const client = new SocketClient(shellinkPaths().socketPath, 1000, clientMessages())
-  try { await client.connect(); return client } catch { client.close(); return null }
+  try {
+    await client.connect()
+    return client
+  } catch (error) {
+    client.close()
+    const code = (error as NodeJS.ErrnoException).code
+    if (code === 'EACCES' || code === 'EPERM') throw error
+    return null
+  }
 }
 
 export async function ensureDaemon(timeoutMs = 10_000): Promise<SocketClient> {

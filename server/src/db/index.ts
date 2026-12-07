@@ -6,22 +6,19 @@ import * as schema from './schema.js'
 fs.mkdirSync(path.dirname(config.dbPath), { recursive: true })
 
 const runningOnBun = typeof (globalThis as { Bun?: unknown }).Bun !== 'undefined'
-let sqlite: any
+const Database = runningOnBun
+  ? (await import('bun:sqlite')).Database
+  : (await import('better-sqlite3')).default
+const sqlite: any = new Database(config.dbPath)
+sqlite.exec('PRAGMA journal_mode = WAL')
+sqlite.exec('PRAGMA synchronous = NORMAL')
 let db: any
 
 if (runningOnBun) {
-  const { Database } = await import('bun:sqlite')
   const { drizzle } = await import('drizzle-orm/bun-sqlite')
-  sqlite = new Database(config.dbPath)
-  sqlite.exec('PRAGMA journal_mode = WAL')
-  sqlite.exec('PRAGMA synchronous = NORMAL')
   db = drizzle(sqlite, { schema })
 } else {
-  const { default: Database } = await import('better-sqlite3')
   const { drizzle } = await import('drizzle-orm/better-sqlite3')
-  sqlite = new Database(config.dbPath)
-  sqlite.pragma('journal_mode = WAL')
-  sqlite.pragma('synchronous = NORMAL')
   db = drizzle(sqlite, { schema })
 }
 
@@ -100,4 +97,20 @@ export { db, schema }
 
 export function closeDatabase(): void {
   try { sqlite.close() } catch { /* already closed */ }
+}
+
+/** The OS releases this SQLite file lock even if the daemon is killed. */
+export function acquireDaemonLock(): () => void {
+  const lock = new Database(`${config.dbPath}.daemon-lock.sqlite`)
+  try {
+    lock.exec('PRAGMA busy_timeout = 0')
+    lock.exec('BEGIN EXCLUSIVE')
+  } catch (error) {
+    lock.close()
+    if ((error as { code?: string }).code === 'SQLITE_BUSY') {
+      throw new Error('Shellink daemon is already running for this database')
+    }
+    throw error
+  }
+  return () => lock.close()
 }

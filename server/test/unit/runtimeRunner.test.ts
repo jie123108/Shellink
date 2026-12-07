@@ -2,8 +2,6 @@ import net from 'node:net'
 import fs from 'node:fs'
 import path from 'node:path'
 import { describe, expect, it, vi } from 'vitest'
-import { config } from '../../src/config.js'
-import { Runtime } from '../../src/runtime.js'
 
 /**
  * Runtime.stop() permanently closes the shared sqlite connection for whichever
@@ -35,6 +33,23 @@ describe('Runtime', () => {
     const runtime = new mod.Runtime()
     await runtime.start()
     await runtime.stop()
+  })
+
+  it('keeps ownership while the socket path is missing with HTTP disabled', async () => {
+    const mod = await freshRuntimeModules()
+    mod.config.httpEnabled = false
+    const owner = new mod.Runtime()
+    await owner.start()
+    try {
+      fs.unlinkSync(mod.config.socketPath)
+      const contender = new mod.Runtime()
+      await expect(contender.start()).rejects.toThrow(/already running/)
+      await contender.stop()
+      expect(fs.readFileSync(mod.config.pidPath, 'utf8').trim()).toBe(String(process.pid))
+      await vi.waitFor(() => expect(fs.existsSync(mod.config.socketPath)).toBe(true), { timeout: 5000 })
+    } finally {
+      await owner.stop()
+    }
   })
 
   it('closes active sessions and propagates a non-ENOENT pid-file cleanup error', async () => {
@@ -77,22 +92,23 @@ describe('Runtime', () => {
     await runtime.stop() // idempotent: waits for the callback-triggered shutdown to finish
   })
 
-  it('closes the socket server when HTTP fails to start', async () => {
+  it('preserves session records when the HTTP port is occupied', async () => {
     const blocker = net.createServer()
     await new Promise<void>((resolve) => blocker.listen(0, '127.0.0.1', () => resolve()))
     const address = blocker.address()
     const busyPort = typeof address === 'object' && address ? address.port : 0
 
-    const originalPort = config.port
-    const originalHttpEnabled = config.httpEnabled
-    config.port = busyPort
-    config.httpEnabled = true
-    const runtime = new Runtime()
+    const mod = await freshRuntimeModules()
+    const manager = (await import('../../src/core/SessionManager.js')).sessionManager
+    const markStale = vi.spyOn(manager, 'markStaleSessions')
+    mod.config.httpEnabled = true
+    mod.config.port = busyPort
+    const runtime = new mod.Runtime()
     try {
       await expect(runtime.start()).rejects.toThrow()
+      expect(markStale).not.toHaveBeenCalled()
     } finally {
-      config.port = originalPort
-      config.httpEnabled = originalHttpEnabled
+      markStale.mockRestore()
       await new Promise<void>((resolve) => blocker.close(() => resolve()))
     }
   })

@@ -10,60 +10,133 @@ import { RpcDispatcher, eventBus, subscriptionEventNames, type SubscriptionEvent
 
 interface Subscription { cleanup: () => void }
 
-async function socketIsLive(socketPath: string): Promise<boolean> {
-  return await new Promise((resolve) => {
+async function assertStaleSocket(socketPath: string): Promise<void> {
+  await new Promise<void>((resolve, reject) => {
     const socket = net.createConnection(socketPath)
-    const finish = (live: boolean) => { socket.destroy(); resolve(live) }
-    socket.once('connect', () => finish(true))
-    socket.once('error', () => finish(false))
-    socket.setTimeout(300, () => finish(false))
+    socket.once('connect', () => {
+      socket.destroy()
+      reject(new Error('Shellink daemon is already running'))
+    })
+    socket.once('error', (error: NodeJS.ErrnoException) => {
+      if (error.code === 'ECONNREFUSED' || error.code === 'ENOENT') resolve()
+      else reject(error)
+    })
+    socket.setTimeout(300, () => {
+      socket.destroy()
+      reject(new Error(`Timed out probing existing socket at ${socketPath}`))
+    })
   })
 }
 
+function sameSocket(left: fs.Stats | undefined, right: fs.Stats | undefined): boolean {
+  return !!left && !!right && left.isSocket() && right.isSocket() && left.dev === right.dev && left.ino === right.ino
+}
+
+function privateBindPath(socketPath: string): string {
+  const dir = path.dirname(socketPath)
+  const maxBytes = process.platform === 'darwin' ? 103 : 107
+  if (Buffer.byteLength(socketPath) > maxBytes) throw new Error(`Unix socket path is too long: ${socketPath}`)
+  const available = maxBytes - Buffer.byteLength(path.join(dir, '/'))
+  for (let i = 0; i < 32; i++) {
+    const name = crypto.randomBytes(12).toString('base64url').slice(0, available)
+    const candidate = path.join(dir, name)
+    if (candidate !== socketPath && !fs.lstatSync(candidate, { throwIfNoEntry: false })) return candidate
+  }
+  throw new Error(`Unable to allocate a private socket name in ${dir}`)
+}
+
 export class ShellinkSocketServer {
-  private readonly server = net.createServer((socket) => this.handle(socket))
+  private server?: net.Server
   private readonly connections = new Set<net.Socket>()
-  private inode: number | null = null
-  private dispatcher: RpcDispatcher
+  private identity?: fs.Stats
+  private monitor?: NodeJS.Timeout
+  private repairing?: Promise<void>
+  private lastWarning?: string
+  private readonly socketPath = config.socketPath
+  private readonly dispatcher: RpcDispatcher
 
   constructor(requestStop: () => void) {
     this.dispatcher = new RpcDispatcher(new SystemService(requestStop))
   }
 
   async listen(): Promise<void> {
-    const dir = path.dirname(config.socketPath)
+    const existing = fs.lstatSync(this.socketPath, { throwIfNoEntry: false })
+    if (existing) {
+      if (!existing.isSocket()) throw new Error(`Refusing to remove a non-socket path: ${this.socketPath}`)
+      await assertStaleSocket(this.socketPath)
+      const current = fs.lstatSync(this.socketPath, { throwIfNoEntry: false })
+      if (sameSocket(existing, current)) fs.unlinkSync(this.socketPath)
+    }
+    await this.bind()
+    this.monitor = setInterval(() => {
+      this.repairing ??= this.checkPath().catch((error: Error) => {
+        if (error.message !== this.lastWarning) console.warn('[Shellink] Unix socket recovery:', error.message)
+        this.lastWarning = error.message
+      }).finally(() => { this.repairing = undefined })
+    }, 1000).unref()
+  }
+
+  private async checkPath(): Promise<void> {
+    const current = fs.lstatSync(this.socketPath, { throwIfNoEntry: false })
+    if (current) {
+      if (!sameSocket(this.identity, current)) throw new Error(`Another entry occupies ${this.socketPath}`)
+    } else {
+      await this.bind()
+      console.log(`[Shellink] Restored Unix socket: ${this.socketPath}`)
+    }
+    this.lastWarning = undefined
+  }
+
+  private async bind(): Promise<void> {
+    const dir = path.dirname(this.socketPath)
     fs.mkdirSync(dir, { recursive: true, mode: 0o700 })
     fs.chmodSync(dir, 0o700)
-    if (fs.existsSync(config.socketPath)) {
-      const stat = fs.lstatSync(config.socketPath)
-      if (!stat.isSocket()) throw new Error(`Refusing to remove a non-socket path: ${config.socketPath}`)
-      if (await socketIsLive(config.socketPath)) throw new Error('Shellink daemon is already running')
-      fs.unlinkSync(config.socketPath)
-    }
+    // net.Server.close() can unlink its bind pathname. Bind under a private
+    // name so retiring a listener can never unlink the public endpoint.
+    const bindPath = privateBindPath(this.socketPath)
+    const server = net.createServer((socket) => this.handle(socket))
     await new Promise<void>((resolve, reject) => {
-      const onError = (error: Error) => { this.server.off('listening', onListening); reject(error) }
-      const onListening = () => { this.server.off('error', onError); resolve() }
-      this.server.once('error', onError)
-      this.server.once('listening', onListening)
-      this.server.listen(config.socketPath)
+      server.once('error', reject)
+      server.listen(bindPath, () => { server.off('error', reject); resolve() })
     })
-    fs.chmodSync(config.socketPath, 0o600)
-    this.inode = fs.lstatSync(config.socketPath).ino
+    try {
+      fs.chmodSync(bindPath, 0o600)
+      const identity = fs.lstatSync(bindPath)
+      // link() publishes exclusively, including if a foreign endpoint appeared
+      // while listen() was pending. Both names are on the same filesystem.
+      fs.linkSync(bindPath, this.socketPath)
+      this.identity = identity
+    } catch (error) {
+      server.close()
+      throw error
+    }
+    this.server?.close()
+    this.server = server
+    // The public endpoint is live. A cleanup failure must not retire it.
+    try { fs.unlinkSync(bindPath) } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') console.warn('[Shellink] Private socket cleanup:', error)
+    }
   }
 
   async close(): Promise<void> {
-    await new Promise<void>((resolve) => {
-      this.server.close(() => resolve())
-      setTimeout(() => {
-        for (const socket of this.connections) socket.destroy()
-      }, 100).unref()
-    })
+    clearInterval(this.monitor)
+    await this.repairing
+    const server = this.server
+    if (!server) return
+    this.server = undefined
     try {
-      const stat = fs.lstatSync(config.socketPath)
-      if (stat.isSocket() && stat.ino === this.inode) fs.unlinkSync(config.socketPath)
+      const current = fs.lstatSync(this.socketPath, { throwIfNoEntry: false })
+      if (sameSocket(this.identity, current)) fs.unlinkSync(this.socketPath)
     } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') console.warn('[Shellink] Unix socket cleanup:', error)
     }
+    const timer = setTimeout(() => {
+      for (const socket of this.connections) socket.destroy()
+    }, 100).unref()
+    await new Promise<void>((resolve) => server.close(() => resolve()))
+    // Clients of a retired listener also belong to this daemon.
+    for (const socket of this.connections) socket.destroy()
+    clearTimeout(timer)
   }
 
   private handle(socket: net.Socket): void {
