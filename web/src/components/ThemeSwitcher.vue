@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { onBeforeUnmount, onMounted, ref } from 'vue'
+import { ChevronDown, Check } from '@lucide/vue'
 import { useI18n } from 'vue-i18n'
 import { useTheme } from '../theme/useTheme'
 import type { ThemeId } from '../theme/themes'
@@ -40,12 +41,10 @@ onBeforeUnmount(() => {
 
 <template>
   <div ref="rootRef" class="popover-anchor">
-    <button type="button" class="theme-trigger" @click="toggle">
+    <button type="button" class="theme-trigger" :aria-expanded="open" :aria-label="$t('app.colorScheme') + ' · ' + (locale === 'zh-CN' ? theme.name : theme.nameEn)" @click="toggle">
       <span class="swatch" :style="{ background: theme.swatches[0] }" />
-      {{ locale === 'zh-CN' ? theme.name : theme.nameEn }}
-      <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-        <path d="M6 9l6 6 6-6" />
-      </svg>
+      <span class="theme-name">{{ locale === 'zh-CN' ? theme.name : theme.nameEn }}</span>
+      <ChevronDown :size="13" aria-hidden="true" />
     </button>
     <div v-if="open" class="theme-popover">
       <div class="theme-menu-title">{{ $t('app.colorScheme') }}</div>
@@ -54,6 +53,7 @@ onBeforeUnmount(() => {
         :key="t.id"
         type="button"
         class="theme-option"
+        :aria-pressed="t.id === themeId"
         :class="{ active: t.id === themeId }"
         @click="pick(t.id)"
       >
@@ -62,9 +62,7 @@ onBeforeUnmount(() => {
         </span>
         <span class="name">{{ locale === 'zh-CN' ? t.name : t.nameEn }}</span>
         <span class="mode-badge">{{ t.mode === 'dark' ? $t('app.dark') : $t('app.light') }}</span>
-        <svg v-if="t.id === themeId" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-          <path d="M5 13l4 4L19 7" />
-        </svg>
+        <Check v-if="t.id === themeId" :size="14" aria-hidden="true" />
       </button>
     </div>
   </div>

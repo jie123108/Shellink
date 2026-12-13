@@ -41,7 +41,7 @@ function scriptUpload(s: MockSession, data: Buffer): void {
       queueMicrotask(() => s.feed('SP_CODEC:base64\n$ '))
       return
     }
-    if (chunk.includes('stty cols') || chunk.includes('stty -echo') || chunk.includes('stty echo')) {
+    if (chunk.includes('stty cols') || chunk.includes('stty -echo') || (chunk.includes('stty echo') && !extractEchoProofMarker(chunk))) {
       queueMicrotask(() => s.feed('$ '))
       return
     }
@@ -63,12 +63,17 @@ function scriptUpload(s: MockSession, data: Buffer): void {
 }
 
 describe('upload PS2 hang regression', () => {
-  it('default prompt regex still classifies a lone PS2 `>` as WAITING_INPUT (known limitation)', async () => {
+  it('does not complete an upload on Bash PS2 after a primary prompt', async () => {
     const s = new MockSession({ id: 'ps2-prompt' })
-    s.completeLoginPublic()
-    s.feed('>')
+    s.feed('$ ')
     await sleep(config.silenceThresholdMs + 40)
     expect(s.state).toBe('WAITING_INPUT')
+    const result = s.waitForStable(3000, { acceptIdle: false })
+    s.feed("printf 'unfinished\n> ")
+    await sleep(config.silenceThresholdMs + 40)
+    expect(s.state).toBe('IDLE')
+    s.feed("'\nfinished\n$ ")
+    await expect(result).resolves.toEqual({ state: 'WAITING_INPUT', timedOut: false })
   })
 
   it('waitForStable times out when already WAITING_INPUT and no output arrives', async () => {
@@ -114,7 +119,7 @@ describe('upload PS2 hang regression', () => {
         queueMicrotask(() => s.feed('SP_CODEC:base64\n$ '))
         return
       }
-      if (chunk.includes('stty cols') || chunk.includes('stty -echo') || chunk.includes('stty echo')) {
+      if (chunk.includes('stty cols') || chunk.includes('stty -echo') || (chunk.includes('stty echo') && !extractEchoProofMarker(chunk))) {
         queueMicrotask(() => s.feed('$ '))
         return
       }
@@ -167,7 +172,7 @@ describe('upload PS2 hang regression', () => {
         queueMicrotask(() => s.feed('SP_CODEC:base64\n$ '))
         return
       }
-      if (chunk.includes('stty cols') || chunk.includes('stty -echo') || chunk.includes('stty echo')) {
+      if (chunk.includes('stty cols') || chunk.includes('stty -echo') || (chunk.includes('stty echo') && !extractEchoProofMarker(chunk))) {
         queueMicrotask(() => s.feed('$ '))
         return
       }
@@ -354,7 +359,7 @@ describe('upload PS2 hang regression', () => {
         queueMicrotask(() => s.feed('SP_CODEC:base64\n$ '))
         return
       }
-      if (chunk.includes('stty cols') || chunk.includes('stty -echo') || chunk.includes('stty echo')) {
+      if (chunk.includes('stty cols') || chunk.includes('stty -echo') || (chunk.includes('stty echo') && !extractEchoProofMarker(chunk))) {
         queueMicrotask(() => s.feed('$ '))
         return
       }
@@ -373,11 +378,12 @@ describe('upload PS2 hang regression', () => {
     }
 
     try {
-      // burstWrite/drain floor the remaining wait at 10s regardless of timeoutMs,
-      // so this still takes ~10s to time out even with a tiny requested budget.
-      await expect(ft.upload(s, '/tmp/echo-only.txt', data, { timeoutMs: 300 })).rejects.toMatchObject({
+      const start = Date.now()
+      await expect(ft.upload(s, '/tmp/echo-only.txt', data, { timeoutMs: 1000 })).rejects.toMatchObject({
         statusCode: 504,
       })
+      expect(s.writes.some(w => w.includes('SP_S_'))).toBe(true)
+      expect(Date.now() - start).toBeLessThan(1900)
     } finally {
       stop()
     }

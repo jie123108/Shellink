@@ -1,18 +1,19 @@
 <script setup lang="ts">
-import { ref, onMounted, computed } from 'vue'
+import { ref, onMounted, onBeforeUnmount, computed, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import {
   NButton,
+  NAlert,
+  NSpin,
   NCard,
   NTag,
   NEmpty,
-  NModal,
-  NSelect,
   NSpace,
   NPopconfirm,
   useMessage,
 } from 'naive-ui'
-import { api, getToken, getSensitiveOpsAuth, type SessionSummary, type Profile } from '../api'
+import { api, getToken, getSensitiveOpsAuth, type SessionSummary } from '../api'
+import CreateSessionModal from '../components/CreateSessionModal.vue'
 import { useSessionsStore } from '../stores/sessions'
 import { useI18n } from 'vue-i18n'
 
@@ -21,10 +22,7 @@ const message = useMessage()
 const { t } = useI18n()
 const sessionsStore = useSessionsStore()
 
-const profiles = ref<Profile[]>([])
 const showCreate = ref(false)
-const selectedProfile = ref<string | null>(null)
-const creating = ref(false)
 const purging = ref(false)
 const hasToken = ref(!!getToken())
 /** From server policy: whether delete/purge needs a token. Safe default until loaded. */
@@ -39,36 +37,6 @@ const STATE_TAG: Record<string, 'default' | 'success' | 'warning' | 'error' | 'i
   IDLE: 'warning',
   WAITING_INPUT: 'success',
   DISCONNECTED: 'default',
-}
-
-const profileOptions = computed(() =>
-  profiles.value.map((p) => {
-    const target =
-      p.connectType === 'command' ? (p.command ?? 'command') : `${p.username}@${p.host}`
-    return { label: `${p.name} (${target})`, value: p.id }
-  }),
-)
-
-async function loadProfiles() {
-  profiles.value = await api<Profile[]>('/profiles')
-}
-
-async function createSession() {
-  if (!selectedProfile.value) return
-  creating.value = true
-  try {
-    const res = await api<{ id: string }>('/sessions', {
-      method: 'POST',
-      body: { profileId: selectedProfile.value },
-    })
-    showCreate.value = false
-    await sessionsStore.refresh()
-    router.push(`/sessions/${res.id}`)
-  } catch (e) {
-    message.error((e as Error).message)
-  } finally {
-    creating.value = false
-  }
 }
 
 async function closeSession(id: string) {
@@ -124,9 +92,29 @@ async function copySessionId(id: string) {
   }
 }
 
+const now = ref(Date.now())
+let clock: number | undefined
+
+function syncClock() {
+  window.clearInterval(clock)
+  if (document.hidden || !sessionsStore.activeCount) return
+  now.value = Date.now()
+  clock = window.setInterval(() => { now.value = Date.now() }, 1000)
+}
+
+watch(() => sessionsStore.activeCount > 0, syncClock)
+onMounted(() => {
+  document.addEventListener('visibilitychange', syncClock)
+  syncClock()
+})
+onBeforeUnmount(() => {
+  document.removeEventListener('visibilitychange', syncClock)
+  window.clearInterval(clock)
+})
+
 function uptime(s: SessionSummary): string {
-  const end = s.closedAt ?? Date.now()
-  const secs = Math.floor((end - s.createdAt) / 1000)
+  const end = s.closedAt ?? (s.active ? now.value : s.createdAt)
+  const secs = Math.max(0, Math.floor((end - s.createdAt) / 1000))
   if (secs < 60) return `${secs}s`
   if (secs < 3600) return `${Math.floor(secs / 60)}m${secs % 60}s`
   return `${Math.floor(secs / 3600)}h${Math.floor((secs % 3600) / 60)}m`
@@ -151,7 +139,6 @@ onMounted(async () => {
   const [auth] = await Promise.all([
     getSensitiveOpsAuth(),
     sessionsStore.init(),
-    loadProfiles(),
   ])
   requireTokenForDelete.value = auth.requireToken
 })
@@ -167,11 +154,19 @@ onMounted(async () => {
       <NButton type="primary" @click="showCreate = true">{{ t('dashboard.newSession') }}</NButton>
     </div>
 
+    <NAlert v-if="sessionsStore.error" type="error" role="alert">
+      <NSpace align="center">
+        <span>{{ sessionsStore.error }}</span>
+        <NButton size="small" :loading="sessionsStore.loading" @click="sessionsStore.refresh">{{ t('common.refresh') }}</NButton>
+      </NSpace>
+    </NAlert>
+    <NSpin v-if="sessionsStore.loading && !sessionsStore.ready" size="small" />
+
     <div class="section-heading">
       <h2>{{ t('dashboard.activeSessions') }} · {{ sessionsStore.activeSessions.length }}</h2>
     </div>
     <NEmpty
-      v-if="sessionsStore.activeSessions.length === 0"
+      v-if="sessionsStore.ready && sessionsStore.activeSessions.length === 0"
       :description="t('dashboard.noActive')"
       style="margin: 32px 0"
     />
@@ -259,7 +254,7 @@ onMounted(async () => {
       </NSpace>
     </div>
     <NEmpty
-      v-if="sessionsStore.closedSessions.length === 0"
+      v-if="sessionsStore.ready && sessionsStore.closedSessions.length === 0"
       :description="t('dashboard.noRecords')"
       style="margin: 32px 0"
     />
@@ -300,34 +295,18 @@ onMounted(async () => {
       </NCard>
     </div>
 
-    <NModal
-      v-model:show="showCreate"
-      preset="dialog"
-      :title="t('dashboard.newSession')"
-      :positive-text="t('common.create')"
-      :negative-text="t('common.cancel')"
-      :loading="creating"
-      @positive-click="createSession"
-    >
-      <NSelect
-        v-model:value="selectedProfile"
-        :options="profileOptions"
-        filterable
-        clearable
-        :placeholder="t('dashboard.profileSearch')"
-        style="margin-top: 12px"
-      />
-    </NModal>
+    <CreateSessionModal v-if="showCreate" @close="showCreate = false" />
   </div>
 </template>
 
 <style scoped>
 .grid {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(300px, 1fr));
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 300px), 1fr));
   gap: 14px;
 }
 .session-card {
+  overflow-wrap: anywhere;
   cursor: pointer;
 }
 .session-card.active {
@@ -337,6 +316,7 @@ onMounted(async () => {
   cursor: default;
   opacity: 0.72;
 }
+.session-card :deep(.n-card-header__main) { min-width: 0; }
 .card-title {
   font-weight: 700;
   display: inline-flex;

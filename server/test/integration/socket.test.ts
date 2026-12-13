@@ -1,4 +1,5 @@
 import { spawn } from 'node:child_process'
+import { once } from 'node:events'
 import fs from 'node:fs'
 import net from 'node:net'
 import os from 'node:os'
@@ -208,12 +209,17 @@ describe('ShellinkSocketServer error paths', () => {
     // socket in a child process, then SIGKILL it so the file is left behind
     // pointing at nothing live (a graceful close() removes the file itself).
     fs.mkdirSync(path.dirname(config.socketPath), { recursive: true, mode: 0o700 })
-    const child = spawn(process.execPath, ['-e', `require('node:net').createServer().listen(process.argv[1])`, config.socketPath], {
-      stdio: 'ignore',
-    })
-    await new Promise((r) => setTimeout(r, 300))
-    child.kill('SIGKILL')
-    await new Promise((r) => setTimeout(r, 100))
+    const child = spawn(process.execPath, [
+      '-e', `require('node:net').createServer().listen(process.argv[1], () => process.send('bound'))`, config.socketPath,
+    ], { stdio: ['ignore', 'ignore', 'ignore', 'ipc'] })
+    const exited = once(child, 'exit')
+    try {
+      const signal = AbortSignal.timeout(10_000)
+      expect(await Promise.race([once(child, 'message', { signal }), exited])).toEqual(['bound', undefined])
+    } finally {
+      child.kill('SIGKILL')
+      await exited
+    }
     expect(fs.existsSync(config.socketPath)).toBe(true)
     expect(fs.lstatSync(config.socketPath).isSocket()).toBe(true)
 

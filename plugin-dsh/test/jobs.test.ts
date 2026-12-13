@@ -38,6 +38,26 @@ function mockStatusClient(replies: ExecStatusResult[]): RpcClient {
 }
 
 describe('pollDaemonJob', () => {
+  it('suppresses download protocol traffic from older daemons, including the final poll', async () => {
+    const client = mockStatusClient([
+      { job: { ...job('DONE'), kind: 'download' }, output: 'SPB_token\nYWJj\nSPE_token', cursor: 2, done: true },
+    ])
+    const output = vi.fn()
+    await pollDaemonJob(client, 'job1', 1, output).done
+    expect(output).not.toHaveBeenCalled()
+    expect((await waitForDaemonJob(client, 'job1', 1)).output).toBe('')
+  })
+
+  it('drains remaining pages even after a job has settled', async () => {
+    const client = mockStatusClient([
+      { job: job('DONE'), output: 'page 1', cursor: 10001, done: true, hasMore: true },
+      { job: job('DONE'), output: 'page 2', cursor: 10002, done: true, hasMore: false },
+    ])
+    const chunks: string[] = []
+    await pollDaemonJob(client, 'job1', 1, text => chunks.push(text), 1).done
+    expect(chunks).toEqual(['page 1', 'page 2'])
+  })
+
   it('does not settle on TIMED_OUT and continues until DONE', async () => {
     const client = mockStatusClient([
       { job: job('TIMED_OUT'), output: 'partial\n', cursor: 2, done: false },

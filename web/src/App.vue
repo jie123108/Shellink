@@ -1,5 +1,6 @@
 <script setup lang="ts">
-import { computed, onMounted, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { LayoutDashboard, Server, Webhook, KeyRound } from '@lucide/vue'
 import { useRoute, useRouter, RouterLink } from 'vue-router'
 import {
   NConfigProvider,
@@ -39,16 +40,9 @@ watch(
   },
 )
 
-async function leaveLoginIfTokenNotRequired() {
-  if (!showTokenEntry.value && isLogin.value) {
-    await router.replace((route.query.redirect as string) || '/')
-  }
-}
-
 onMounted(async () => {
   const auth = await getSensitiveOpsAuth()
   showTokenEntry.value = auth.requireToken
-  await leaveLoginIfTokenNotRequired()
   if (!isLogin.value) {
     void sessionsStore.init()
   }
@@ -56,11 +50,13 @@ onMounted(async () => {
 
 watch(isLogin, (login) => {
   if (login) {
-    void leaveLoginIfTokenNotRequired()
+    sessionsStore.dispose()
     return
   }
   void sessionsStore.init()
 })
+
+onBeforeUnmount(() => sessionsStore.dispose())
 
 const selectedLocale = computed(() => i18n.global.locale.value)
 const naiveLocale = computed(() => (selectedLocale.value === 'zh-CN' ? zhCN : enUS))
@@ -68,9 +64,9 @@ const naiveDateLocale = computed(() => (selectedLocale.value === 'zh-CN' ? dateZ
 const naiveTheme = computed(() => (isDark.value ? darkTheme : lightTheme))
 
 const navItems = computed(() => [
-  { key: '/', label: t('app.dashboard'), icon: 'grid' as const },
-  { key: '/profiles', label: t('app.profiles'), icon: 'server' as const },
-  { key: '/webhook-messages', label: t('app.webhookMessages'), icon: 'webhook' as const },
+  { key: '/', label: t('app.dashboard'), icon: LayoutDashboard },
+  { key: '/profiles', label: t('app.profiles'), icon: Server },
+  { key: '/webhook-messages', label: t('app.webhookMessages'), icon: Webhook },
 ])
 
 const activeKey = computed(() => {
@@ -92,6 +88,10 @@ const pageMeta = computed(() => {
   }
   return { title: t('app.dashboard'), subtitle: t('app.dashSub') }
 })
+
+const tokenLabel = computed(() =>
+  [t('app.setToken'), hasToken.value ? t('app.tokenSet') : t('app.tokenUnset')].join(' · '),
+)
 
 function goSetToken() {
   router.push({ path: '/login', query: { redirect: route.fullPath } })
@@ -131,33 +131,17 @@ function isNavActive(key: string) {
             </div>
 
             <div class="sidebar-section-label">{{ t('app.navigate') }}</div>
-            <nav class="sidebar-nav">
+            <nav class="sidebar-nav" :aria-label="t('app.navigate')">
               <RouterLink
                 v-for="item in navItems"
                 :key="item.key"
                 :to="item.key"
+                :aria-label="item.label"
+                :title="item.label"
                 class="sidebar-nav-item"
                 :class="{ active: isNavActive(item.key) }"
               >
-                <svg v-if="item.icon === 'grid'" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-                  <rect x="3" y="3" width="7" height="9" rx="1.5" />
-                  <rect x="14" y="3" width="7" height="5" rx="1.5" />
-                  <rect x="14" y="12" width="7" height="9" rx="1.5" />
-                  <rect x="3" y="16" width="7" height="5" rx="1.5" />
-                </svg>
-                <svg v-else-if="item.icon === 'server'" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-                  <rect x="3" y="4" width="18" height="7" rx="1.5" />
-                  <rect x="3" y="13" width="18" height="7" rx="1.5" />
-                  <circle cx="7" cy="7.5" r="0.9" fill="currentColor" stroke="none" />
-                  <circle cx="7" cy="16.5" r="0.9" fill="currentColor" stroke="none" />
-                </svg>
-                <svg v-else width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-                  <path d="M9 17a4 4 0 1 1 3.4-6.2" />
-                  <circle cx="17" cy="7" r="2.3" />
-                  <circle cx="7" cy="17" r="2.3" />
-                  <circle cx="17" cy="17" r="2.3" />
-                  <path d="M13.8 8.7 15.5 15.1" />
-                </svg>
+                <component :is="item.icon" aria-hidden="true" />
                 <span>{{ item.label }}</span>
               </RouterLink>
             </nav>
@@ -169,10 +153,12 @@ function isNavActive(key: string) {
                 <button
                   type="button"
                   class="token-chip"
+                  :aria-label="tokenLabel"
+                  :title="tokenLabel"
                   :class="{ set: hasToken }"
                   @click="goSetToken"
                 >
-                  <span class="dot" />
+                  <KeyRound :size="15" aria-hidden="true" />
                   <span>{{ hasToken ? t('app.tokenSet') : t('app.tokenUnset') }}</span>
                 </button>
                 <button type="button" class="link-btn" @click="goSetToken">{{ t('app.setToken') }}</button>

@@ -1,4 +1,3 @@
-import { execSync } from 'node:child_process'
 import fs from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -7,6 +6,7 @@ import { buildApp } from '../../src/app.js'
 import { setupWsGateway } from '../../src/ws/gateway.js'
 import type { FastifyInstance } from 'fastify'
 import { TestClient, waitForState } from '../helpers/client.js'
+import { hasDocker, composeUp, composeDown } from '../helpers/dockerCompose.js'
 import { resetDb } from '../helpers/resetDb.js'
 import { runSharedOps } from './shared-ops.js'
 
@@ -15,42 +15,13 @@ const fixturesDir = path.resolve(__dirname, '../fixtures')
 const keyPath = path.join(fixturesDir, 'keys/id_ed25519')
 const expectDir = path.join(fixturesDir, 'expect')
 
-function dockerAvailable(): boolean {
-  try {
-    execSync('docker info', { stdio: 'ignore' })
-    return true
-  } catch {
-    return false
-  }
-}
-
-function composeUp(): void {
-  execSync('docker compose -f test/docker/docker-compose.yml up -d --build --wait', {
-    cwd: path.resolve(__dirname, '../..'),
-    stdio: 'inherit',
-  })
-}
-
-function composeDown(): void {
-  try {
-    execSync('docker compose -f test/docker/docker-compose.yml down -v', {
-      cwd: path.resolve(__dirname, '../..'),
-      stdio: 'ignore',
-    })
-  } catch {
-    // ignore
-  }
-}
-
-const hasDocker = dockerAvailable()
-
 describe.skipIf(!hasDocker)('e2e docker sessions', () => {
   let app: FastifyInstance
   let baseUrl: string
   let client: TestClient
 
   beforeAll(async () => {
-    composeUp()
+    await composeUp()
     resetDb()
     app = await buildApp({ logger: false, skipMarkStale: true })
     await app.listen({ port: 0, host: '127.0.0.1' })
@@ -64,7 +35,7 @@ describe.skipIf(!hasDocker)('e2e docker sessions', () => {
   afterAll(async () => {
     resetDb()
     await app.close()
-    composeDown()
+    await composeDown()
   })
 
   it('SSH password direct to target', async () => {

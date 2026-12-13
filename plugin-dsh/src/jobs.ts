@@ -15,8 +15,12 @@ export function pollDaemonJob(client: RpcClient, jobId: string, startSeq: number
   const done = (async () => {
     while (!canceled) {
       const status = await client.request<ExecStatusResult>('sessions.execStatus', { jobId, since: cursor, waitMs })
-      if (status.output) {
+      if (status.job.kind === 'exec' && status.output) {
         onOutput(status.output)
+      }
+      if (status.hasMore && status.cursor > cursor) {
+        cursor = status.cursor
+        continue
       }
       cursor = status.cursor
       if (status.done || DAEMON_JOB_SETTLED.has(status.job.status)) {
@@ -56,7 +60,7 @@ export async function waitForDaemonJob(
   try {
     await hooks.done
     const last = await client.request<ExecStatusResult>('sessions.execStatus', { jobId, since: 0, waitMs: 0 })
-    return { job: last.job, output: output || last.output }
+    return { job: last.job, output: last.job.kind === 'exec' ? output || last.output : '' }
   } finally {
     signal?.removeEventListener('abort', abort)
   }

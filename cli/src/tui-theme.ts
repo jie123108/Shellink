@@ -27,10 +27,10 @@ export function padStartVisible(text: string, width: number): string {
 /** Draw a single-line top border with optional left/right labels. */
 export function borderTop(width: number, left = '', right = ''): string {
   const leftPart = left ? `─ ${left} ` : ''
-  const rightPart = right ? ` ${right} ─` : ''
+  const rightPart = right && visibleWidth(leftPart) + visibleWidth(right) + 5 <= width ? ` ${right} ─` : ''
   const used = 2 + visibleWidth(leftPart) + visibleWidth(rightPart)
   const fill = Math.max(0, width - used)
-  return accent(`┌${leftPart}${'─'.repeat(fill)}${rightPart}┐`)
+  return accent(`┌${truncateToWidth(leftPart, Math.max(0, width - 2), '')}${'─'.repeat(fill)}${rightPart}┐`)
 }
 
 export function borderBottom(width: number): string {

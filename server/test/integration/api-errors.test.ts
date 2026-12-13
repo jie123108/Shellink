@@ -1,3 +1,4 @@
+import { extractEchoProofMarker } from '../helpers/echoProofMarker.js'
 import crypto from 'node:crypto'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import type { FastifyInstance } from 'fastify'
@@ -281,9 +282,11 @@ describe('RemoteEdit error scripted paths', () => {
     s.write = (data: string, opts?) => {
       orig(data, opts)
       queueMicrotask(() => {
-        if (data.includes('SP_EDIT_ENGINE')) { s.feed('SP_EDIT_ENGINE:sed\n$ '); s.forceState('WAITING_INPUT') }
+        const marker = extractEchoProofMarker(data)
+        if (marker) { s.feed(`\n${marker}\n$ `); s.forceState('WAITING_INPUT') }
+        else if (data.includes('SP_EDIT_ENGINE')) { s.feed('SP_EDIT_ENGINE:sed\n$ '); s.forceState('WAITING_INPUT') }
         else if (data.includes('SP_DEC')) { s.feed('SP_DEC:base64\n$ '); s.forceState('WAITING_INPUT') }
-        else if (data.includes('sed ') || data.includes('grep') || data.includes('SP_EDIT')) {
+        else if (data.includes('/bin/sh ')) {
           s.feed('SP_EDIT:err:not_found:Could not find the exact text\n$ '); s.forceState('WAITING_INPUT')
         } else { s.feed('$ '); s.forceState('WAITING_INPUT') }
       })

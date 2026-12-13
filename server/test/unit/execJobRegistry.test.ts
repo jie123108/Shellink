@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import { ExecJobRegistry } from '../../src/core/ExecJobRegistry.js'
 
 describe('ExecJobRegistry', () => {
@@ -85,6 +85,37 @@ describe('ExecJobRegistry', () => {
     const b = reg.create('s1', 'edit', { remotePath: '/x', startSeq: 1, timeoutMs: 100 })
     reg.create('s2', 'exec', { startSeq: 0, timeoutMs: 100 })
     expect(reg.listForSession('s1').map((j) => j.id)).toEqual([a.id, b.id])
+  })
+
+  it('retains a disconnected snapshot for both existing and late waiters, then expires it', async () => {
+    vi.useFakeTimers()
+    try {
+      const reg = new ExecJobRegistry(() => 42)
+      const done = reg.create('s1', 'exec', { startSeq: 0, timeoutMs: 50 })
+      reg.settle(done.id, 'DONE')
+      const job = reg.create('s1', 'exec', { startSeq: 30, timeoutMs: 50 })
+      const waiting = reg.waitUntilTerminal(job.id, 1000)
+      reg.disconnectSession('s1')
+      const snapshot = await waiting
+      expect(snapshot).toMatchObject({ status: 'DISCONNECTED', state: 'DISCONNECTED', endSeq: 42 })
+      expect(await reg.waitUntilTerminal(job.id, 0)).toEqual(snapshot)
+      expect(reg.get(done.id)?.status).toBe('DONE')
+      vi.advanceTimersByTime(600_001)
+      expect(reg.get(job.id)).toBeUndefined()
+      expect(reg.listForSession('s1')).toEqual([])
+    } finally { vi.useRealTimers() }
+  })
+
+  it('bounds disconnected session retention without expiring active sessions', () => {
+    const reg = new ExecJobRegistry()
+    const live = reg.create('live', 'exec', { startSeq: 0, timeoutMs: 1 })
+    for (let i = 0; i < 101; i++) {
+      reg.create(String(i), 'exec', { startSeq: 0, timeoutMs: 1 })
+      reg.disconnectSession(String(i))
+    }
+    expect(reg.listForSession('0')).toHaveLength(0)
+    expect(reg.listForSession('100')).toHaveLength(1)
+    expect(reg.get(live.id)?.status).toBe('RUNNING')
   })
 
   it('clearSession settles RUNNING jobs as DISCONNECTED and drops all records', () => {

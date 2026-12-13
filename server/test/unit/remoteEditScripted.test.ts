@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest'
 import { bus } from '../../src/core/events.js'
 import { RemoteEdit } from '../../src/core/RemoteEdit.js'
 import { SessionOpLock } from '../../src/core/SessionOpLock.js'
+import { extractEchoProofMarker } from '../helpers/echoProofMarker.js'
 import { MockSession } from '../helpers/mockSession.js'
 
 describe('RemoteEdit scripted sed path', () => {
@@ -32,11 +33,14 @@ describe('RemoteEdit scripted sed path', () => {
     s.write = (data: string, opts?) => {
       origWrite(data, opts)
       queueMicrotask(() => {
-        if (data.includes('SP_EDIT_ENGINE')) {
+        const marker = extractEchoProofMarker(data)
+        if (marker) {
+          s.feed('\n' + marker + '\n$ '); s.forceState('WAITING_INPUT')
+        } else if (data.includes('SP_EDIT_ENGINE')) {
           s.feed('SP_EDIT_ENGINE:sed\n$ '); s.forceState('WAITING_INPUT')
         } else if (data.includes('SP_DEC')) {
           s.feed('SP_DEC:base64\n$ '); s.forceState('WAITING_INPUT')
-        } else if (data.includes('SP_EDIT:') || data.includes('sed ') || data.includes('grep -F')) {
+        } else if (data.includes('/bin/sh ')) {
           s.feed('SP_EDIT:ok:1\n$ '); s.forceState('WAITING_INPUT')
         } else {
           s.feed('$ '); s.forceState('WAITING_INPUT')

@@ -3,7 +3,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { describe, expect, it, vi } from 'vitest'
 import { bus } from '../../src/core/events.js'
-import { RemoteEdit, type TextEdit } from '../../src/core/RemoteEdit.js'
+import { RemoteEdit } from '../../src/core/RemoteEdit.js'
 import { SessionOpLock } from '../../src/core/SessionOpLock.js'
 import { sessionManager } from '../../src/core/SessionManager.js'
 import { resolveSshPrivateKey } from '../../src/core/sshIdentity.js'
@@ -107,24 +107,16 @@ describe('RemoteEdit catch cleanup and defensive branches', () => {
     }
   })
 
-  it('covers the defensive empty-oldText guard in runSedEdit when called directly', async () => {
+  it('rejects empty oldText before probing or writing to any remote engine', async () => {
     const historySource = { history: () => ({ cursor: 0, text: '' }) }
     const re = new RemoteEdit(historySource, new SessionOpLock())
     const s = new MockSession({ id: 're-sed-empty' })
     s.forceState('WAITING_INPUT')
 
-    const direct = re as unknown as {
-      runSedEdit: (
-        session: MockSession,
-        remotePath: string,
-        edits: TextEdit[],
-        timeoutMs: number,
-        startAt: number,
-      ) => Promise<unknown>
-    }
     await expect(
-      direct.runSedEdit(s, '/tmp/x', [{ oldText: '', newText: 'y' }], 5_000, Date.now()),
+      re.edit(s, '/tmp/x', [{ oldText: '', newText: 'y' }], 5_000),
     ).rejects.toMatchObject({ statusCode: 400 })
+    expect(s.writes).toHaveLength(0)
   })
 })
 

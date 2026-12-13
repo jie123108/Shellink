@@ -17,7 +17,7 @@ function selfCommand(): { command: string; args: string[] } {
   if (typeof (globalThis as { Bun?: unknown }).Bun !== 'undefined') {
     return { command: process.execPath, args: ['server', 'run'] }
   }
-  return { command: process.execPath, args: [fileURLToPath(import.meta.url), 'server', 'run'] }
+  return { command: process.execPath, args: [fileURLToPath(new URL('./index.js', import.meta.url)), 'server', 'run'] }
 }
 
 export async function connectDaemon(): Promise<SocketClient | null> {

@@ -217,7 +217,8 @@ export class LocalPtySession extends BaseSession {
   private proc: PtyLike | null = null
 
   constructor(cfg: LocalPtySessionConfig) {
-    super(cfg)
+    const bun = typeof (globalThis as { Bun?: unknown }).Bun !== 'undefined'
+    super(bun ? { ...cfg, cols: Math.max(cfg.cols, BUN_PTY_DEFAULT_COLS) } : cfg)
     this.cfg = cfg
   }
 

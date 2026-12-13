@@ -1,5 +1,4 @@
 import crypto from 'node:crypto'
-import { execSync } from 'node:child_process'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest'
@@ -8,6 +7,7 @@ import { buildApp } from '../../src/app.js'
 import { config } from '../../src/config.js'
 import { setupWsGateway } from '../../src/ws/gateway.js'
 import { TestClient, waitForState } from '../helpers/client.js'
+import { hasDocker, composeUp, composeDown } from '../helpers/dockerCompose.js'
 import { resetDb } from '../helpers/resetDb.js'
 import {
   applyBastionNetem,
@@ -17,40 +17,10 @@ import {
 } from '../helpers/netem.js'
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
-const serverRoot = path.resolve(__dirname, '../..')
 const expectDir = path.resolve(__dirname, '../fixtures/expect')
 
 /** Sized for ~30s transfer budget at 100kbps with base64 overhead (~10.5s ideal). */
 const TRANSFER_BYTES = 96 * 1024
-
-function dockerAvailable(): boolean {
-  try {
-    execSync('docker info', { stdio: 'ignore' })
-    return true
-  } catch {
-    return false
-  }
-}
-
-function composeUp(): void {
-  execSync('docker compose -f test/docker/docker-compose.yml up -d --build --wait', {
-    cwd: serverRoot,
-    stdio: 'inherit',
-  })
-}
-
-function composeDown(): void {
-  try {
-    execSync('docker compose -f test/docker/docker-compose.yml down -v', {
-      cwd: serverRoot,
-      stdio: 'ignore',
-    })
-  } catch {
-    // ignore
-  }
-}
-
-const hasDocker = dockerAvailable()
 
 describe.skipIf(!hasDocker)('e2e network impairment (jump path)', () => {
   let app: FastifyInstance
@@ -82,7 +52,7 @@ describe.skipIf(!hasDocker)('e2e network impairment (jump path)', () => {
     // Delay/loss/rate make PTY gaps longer than the default 150ms vitest silence.
     config.silenceThresholdMs = 2_000
 
-    composeUp()
+    await composeUp()
     waitTargetReachableFromBastion(30_000)
     resetDb()
     app = await buildApp({ logger: false, skipMarkStale: true })
@@ -109,7 +79,7 @@ describe.skipIf(!hasDocker)('e2e network impairment (jump path)', () => {
     if (sid) await client.closeSession(sid).catch(() => {})
     resetDb()
     await app.close()
-    composeDown()
+    await composeDown()
   })
 
   afterEach(async () => {
@@ -138,11 +108,13 @@ describe.skipIf(!hasDocker)('e2e network impairment (jump path)', () => {
     const remotePath = `/tmp/sp-netem-${crypto.randomBytes(4).toString('hex')}.bin`
     const payload = crypto.randomBytes(TRANSFER_BYTES)
     const sha = crypto.createHash('sha256').update(payload).digest('hex')
+    const started = Date.now()
     const up = await client.upload(sessionId, remotePath, payload, {
       sha256: sha,
       timeoutMs: 30_000,
     })
     expect(up.status, JSON.stringify(up.json)).toBe(200)
+    expect(Date.now() - started).toBeLessThan(30_000)
     const body = up.json as { ok: boolean; size: number }
     expect(body.ok).toBe(true)
     expect(body.size).toBe(payload.length)

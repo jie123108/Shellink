@@ -53,7 +53,7 @@ describe('FileTransfer download/upload with scripted session', () => {
     await expect(ft.download(s2, '/tmp/x')).rejects.toMatchObject({ statusCode: 409 })
   })
 
-  it('downloads via scripted codec probe and markers', async () => {
+  it.each([0, 350])('downloads across history pages with %i ms of silence', async pause => {
     const stored: Array<{ seq: number; plain: string }> = []
     const onData = (e: { sessionId: string; seq: number; direction: string; plain: string }) => {
       if (e.sessionId === 'ft3' && e.direction === 'output') {
@@ -64,7 +64,7 @@ describe('FileTransfer download/upload with scripted session', () => {
 
     const historySource = {
       history(_id: string, since = 0) {
-        const parts = stored.filter((c) => c.seq > since)
+        const parts = stored.filter((c) => c.seq > since).slice(0, 1)
         return {
           cursor: parts.length ? parts[parts.length - 1]!.seq : since,
           text: parts.map((c) => c.plain).join(''),
@@ -91,7 +91,10 @@ describe('FileTransfer download/upload with scripted session', () => {
           const begin = bm?.[1] ?? 'SPB_x'
           const end = em?.[1] ?? 'SPE_x'
           const payload = Buffer.from('abc').toString('base64')
-          s.feed(`${begin}\n${payload}\n${end}\n$ `)
+          s.feed(`${begin}\n${payload.slice(0, 2)}`)
+          if (pause) await sleep(pause)
+          s.feed(`${payload.slice(2)}\n${end.slice(0, 5)}`)
+          s.feed(`${end.slice(5)}\n$ `)
         } else {
           s.feed('$ ')
         }
@@ -110,6 +113,9 @@ describe('FileTransfer download/upload with scripted session', () => {
 
   it('basenameForDisposition sanitizes', () => {
     const ft = new FileTransfer({ history: () => ({ cursor: 0, text: '' }) }, new SessionOpLock())
+    const cd = ft.downloadDisposition('/tmp/北京 "a".txt')
+    expect(cd).toContain(`filename*=UTF-8''${encodeURIComponent('北京 "a".txt')}`)
+    expect(cd).toMatch(/^[\x20-\x7e]+$/)
     expect(ft.basenameForDisposition('/a/b/c.txt')).toBe('c.txt')
     expect(ft.basenameForDisposition('/a/"x\ny"')).toBe('_x_y_')
   })

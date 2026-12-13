@@ -1,13 +1,16 @@
+import { commitEdit, shellEditScript } from './shellEdit.js'
 import crypto from 'node:crypto'
 import { config } from '../config.js'
 import type { BaseSession } from './BaseSession.js'
 import {
   echoProofEcho,
   hasMarkerLine,
+  restoreTransferPrompt,
   shellQuote,
   type TransferHistorySource,
   validateRemotePath,
 } from './FileTransfer.js'
+import { OperationBudget } from './OperationBudget.js'
 import { TransferError } from './TransferError.js'
 import type { SessionOpLock } from './SessionOpLock.js'
 
@@ -32,7 +35,7 @@ export interface RemoteEditResult {
  * stdout: SP_EDIT:ok:<n> 或 SP_EDIT:err:<code>:<message>
  */
 const PYTHON_EDIT_SCRIPT = `
-import sys, json, os, tempfile
+import sys, json, os
 
 def fail(code, msg):
     msg = str(msg).replace("\\n", " ").replace("\\r", " ")
@@ -96,16 +99,15 @@ content = text.replace("\\r\\n", "\\n").replace("\\r", "\\n")
 
 matches = []
 for i, old_n, new_n in norm_edits:
-    count = content.count(old_n)
-    if count == 0:
+    idx = content.find(old_n)
+    if idx < 0:
         if len(norm_edits) == 1:
             fail("not_found", "Could not find the exact text. oldText must match exactly including whitespace.")
         fail("not_found", "Could not find edits[%d]. oldText must match exactly including whitespace." % i)
-    if count > 1:
+    if content.find(old_n, idx + 1) >= 0:
         if len(norm_edits) == 1:
-            fail("duplicate", "Found %d occurrences; oldText must be unique. Provide more context." % count)
-        fail("duplicate", "Found %d occurrences of edits[%d]; each oldText must be unique." % (count, i))
-    idx = content.find(old_n)
+            fail("duplicate", "Found multiple occurrences. oldText must be unique. Provide more context.")
+        fail("duplicate", "Found multiple occurrences of edits[%d]. Each oldText must be unique." % i)
     matches.append((i, idx, len(old_n), new_n))
 
 matches.sort(key=lambda m: m[1])
@@ -130,13 +132,15 @@ else:
     out_text = new_content
 
 out_bytes = bom + out_text.encode("utf-8")
-dir_name = os.path.dirname(path) or "."
-fd, tmp = tempfile.mkstemp(prefix=".shellink-edit-", dir=dir_name)
+tmp = payload["stage"]
+try:
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+except OSError as e:
+    fail("write", e)
 try:
     with os.fdopen(fd, "wb") as f:
         f.write(out_bytes)
     os.chmod(tmp, os.stat(path).st_mode & 0o7777)
-    os.replace(tmp, path)
 except Exception as e:
     try:
         os.unlink(tmp)
@@ -227,7 +231,7 @@ export class RemoteEdit {
   /** 加宽 PTY，避免长命令被终端折行插入空格破坏路径/参数 */
   private async widenPty(session: BaseSession, timeoutMs: number, signal?: AbortSignal): Promise<void> {
     try {
-      session.resize(10_000, 50)
+      session.applySize(10_000, 50)
     } catch {
       // ignore
     }
@@ -245,9 +249,11 @@ export class RemoteEdit {
     timeoutMs: number,
     signal?: AbortSignal,
   ): Promise<{ output: string; timedOut: boolean; state: string }> {
+    if (signal?.aborted) throw new TransferError('Edit canceled', 499)
     const startSeq = session.lastSeq
     session.write(command.endsWith('\n') || command.endsWith('\r') ? command : command + '\n')
-    const { state, timedOut } = await session.waitForStable(timeoutMs, { signal })
+    const { state, timedOut } = await session.waitForStable(timeoutMs, { signal, acceptIdle: false })
+    if (signal?.aborted) throw new TransferError('Edit canceled', 499)
     const { text } = this.historySource.history(session.id, startSeq, 50_000)
     return { output: text, timedOut, state }
   }
@@ -323,42 +329,49 @@ export class RemoteEdit {
     throw new TransferError('No remote file decoder is available (requires openssl, base64, python3, or xxd)', 502)
   }
 
+  private async sendAndConfirm(
+    session: BaseSession, command: string, marker: string, budget: OperationBudget,
+    onCommit?: (ms: number) => void,
+  ): Promise<void> {
+    const message = 'Timed out writing the remote temporary file'
+    const since = session.lastSeq
+    budget.remaining(message)
+    session.write(command + '\n')
+    const end = onCommit ? Date.now() + budget.observeCommit(onCommit) : undefined
+    for (;;) {
+      const { text } = this.historySource.history(session.id, since, 50_000)
+      if (hasMarkerLine(text, marker)) return
+      if (hasMarkerLine(text, 'SP_MOVE_FAILED')) throw new TransferError('Could not atomically replace the remote file', 502)
+      if (hasMarkerLine(text, 'SP_WRITE_FAILED')) throw new TransferError('Could not decode the remote temporary file', 502)
+      if (session.isClosed()) throw new TransferError('Session disconnected during file edit', 502)
+      if (end !== undefined && Date.now() >= end) throw new TransferError('Remote edit result could not be confirmed', 504)
+      if (budget.signal?.aborted || end === undefined) budget.remaining(message)
+      await sleep(8)
+    }
+  }
+
   private async writeRemoteBase64File(
     session: BaseSession,
     remotePath: string,
     data: Buffer,
-    timeoutMs: number,
+    budget: OperationBudget,
     decoder: 'openssl' | 'base64' | 'python3' | 'xxd',
-    signal?: AbortSignal,
   ): Promise<void> {
-    const token = crypto.randomBytes(4).toString('hex')
+    const token = crypto.randomBytes(8).toString('hex')
     const out = shellQuote(remotePath)
-    const b64Name = `/tmp/e${token}`
+    const b64Name = remotePath + '.b64'
     const quotedB64 = shellQuote(b64Name)
     const encoded = decoder === 'xxd' ? data.toString('hex') : data.toString('base64')
     const marker = `SP_WROTE_${token}`
 
-    // One chunk per write, each carrying its own acknowledgement, and never more than
-    // one line in flight. A tty input queue only holds ~1024 bytes and an interactive
-    // shell drains it slowly, so anything pushed past that is dropped by the kernel
-    // mid-line and leaves the shell stuck on a PS2 continuation. See FileTransfer's
-    // burstWrite for the failure this pacing was derived from.
+    // Keep one short, acknowledged line in flight for interactive shells.
     const chunkSize = 768
-    session.write(`: > ${quotedB64}\n`)
     for (let i = 0; i < encoded.length; i += chunkSize) {
       const chunk = encoded.slice(i, i + chunkSize)
       const sync = `SP_S_${token}_${i}`
-      const syncSeq = session.lastSeq
-      session.write(`printf '%s' '${chunk}' >> ${quotedB64}; ${echoProofEcho(sync)}\n`)
-      const deadline = Date.now() + timeoutMs
-      for (;;) {
-        const { text } = this.historySource.history(session.id, syncSeq, 50_000)
-        if (hasMarkerLine(text, sync)) break
-        if (signal?.aborted || Date.now() >= deadline || session.state === 'DISCONNECTED') {
-          throw new TransferError(signal?.aborted ? 'Edit canceled' : 'Timed out writing the remote temporary file', signal?.aborted ? 499 : 504)
-        }
-        await sleep(4)
-      }
+      const append = `printf '%s' '${chunk}' ${i ? '>>' : '>'} ${quotedB64}`
+      await this.sendAndConfirm(session,
+        `(umask 077; ${append}) && ${echoProofEcho(sync)} || printf '\\nSP_WRITE_FAILED\\n'`, sync, budget)
     }
 
     const decode = decoder === 'openssl'
@@ -369,115 +382,12 @@ export class RemoteEdit {
           ? `python3 -c ${shellQuote(`import base64; open(${JSON.stringify(remotePath)},"wb").write(base64.b64decode(open(${JSON.stringify(b64Name)},"rb").read()))`)}`
           : `xxd -r -p < ${quotedB64} > ${out}`
 
-    const drain = `SP_DRAIN_${token}`
-    let startSeq = session.lastSeq
-    session.write(`${echoProofEcho(drain)}\n`)
-    const drainDeadline = Date.now() + timeoutMs
-    for (;;) {
-      const { text } = this.historySource.history(session.id, startSeq, 50_000)
-      if (hasMarkerLine(text, drain)) break
-      if (signal?.aborted || Date.now() >= drainDeadline || session.state === 'DISCONNECTED') {
-        throw new TransferError(signal?.aborted ? 'Edit canceled' : 'Timed out writing the remote temporary file', signal?.aborted ? 499 : 504)
-      }
-      await sleep(40)
-    }
-
-    startSeq = session.lastSeq
-    session.write(`${decode}; rm -f ${quotedB64}; ${echoProofEcho(marker)}\n`)
-    const writeDeadline = Date.now() + timeoutMs
-    for (;;) {
-      const { text } = this.historySource.history(session.id, startSeq, 50_000)
-      if (hasMarkerLine(text, marker)) break
-      if (signal?.aborted || Date.now() >= writeDeadline || session.state === 'DISCONNECTED') {
-        throw new TransferError(signal?.aborted ? 'Edit canceled' : 'Timed out writing the remote temporary file', signal?.aborted ? 499 : 504)
-      }
-      await sleep(40)
-    }
-    {
-      const settleDeadline = Date.now() + 5_000
-      while (Date.now() < settleDeadline) {
-        if (signal?.aborted) break
-        const state = session.state
-        if (state === 'WAITING_INPUT' || state === 'DISCONNECTED') break
-        await sleep(40)
-      }
-    }
+    await this.sendAndConfirm(session,
+      `(umask 077; ${decode}) && [ "$(wc -c < ${out})" -eq ${data.length} ] && rm -f ${quotedB64} && ${echoProofEcho(marker)} || printf '\\nSP_WRITE_FAILED\\n'`,
+      marker, budget)
   }
 
-  private async runPythonEdit(
-    session: BaseSession,
-    engine: 'python3' | 'python',
-    pathClean: string,
-    edits: TextEdit[],
-    timeoutMs: number,
-    startAt: number,
-    signal?: AbortSignal,
-  ): Promise<RemoteEditResult> {
-    const id = crypto.randomBytes(4).toString('hex')
-    const payloadObj = { path: pathClean, edits }
-    const payloadBytes = Buffer.from(JSON.stringify(payloadObj), 'utf-8')
-    const scriptBytes = Buffer.from(PYTHON_EDIT_SCRIPT, 'utf-8')
-    const pyBin = engine === 'python3' ? 'python3' : 'python'
-    // 短路径，降低 PTY 折行破坏概率
-    const scriptPath = `/tmp/spe${id}.py`
-    const payloadPath = `/tmp/spe${id}.json`
-
-    await this.widenPty(session, timeoutMs, signal)
-    await this.execCapture(session, 'stty -echo 2>/dev/null || true', 10_000, signal)
-    this.assertReady(session)
-
-    const decoder = await this.probeDecoder(session, timeoutMs, signal)
-    this.assertReady(session)
-
-    try {
-      const stepTimeout = Math.max(Math.floor((timeoutMs - (Date.now() - startAt)) / 3), 10_000)
-      await this.writeRemoteBase64File(session, scriptPath, scriptBytes, stepTimeout, decoder, signal)
-      this.assertReady(session)
-      await this.writeRemoteBase64File(session, payloadPath, payloadBytes, stepTimeout, decoder, signal)
-      this.assertReady(session)
-
-      const remaining = Math.max(timeoutMs - (Date.now() - startAt), 10_000)
-      const r = await this.execCapture(
-        session,
-        [
-          `${pyBin} ${shellQuote(scriptPath)} < ${shellQuote(payloadPath)}`,
-          `rm -f ${shellQuote(scriptPath)} ${shellQuote(payloadPath)}`,
-          'stty echo 2>/dev/null || true',
-        ].join('; '),
-        remaining,
-        signal,
-      )
-      if (r.timedOut) {
-        await this.execCapture(session, 'stty echo 2>/dev/null || true', 10_000).catch(() => {})
-        throw new TransferError(signal?.aborted ? 'Edit canceled' : 'Remote edit timed out', signal?.aborted ? 499 : 504)
-      }
-      const parsed = parseEditResult(r.output)
-      if (!parsed.ok) throw mapEditError(parsed.code, parsed.message)
-      return {
-        ok: true,
-        path: pathClean,
-        engine,
-        replaced: parsed.replaced,
-        durationMs: Date.now() - startAt,
-      }
-    } catch (err) {
-      await this.execCapture(
-        session,
-        `rm -f ${shellQuote(scriptPath)} ${shellQuote(payloadPath)}; stty echo 2>/dev/null || true`,
-        10_000,
-      ).catch(() => {})
-      throw err
-    }
-  }
-
-  private async runSedEdit(
-    session: BaseSession,
-    pathClean: string,
-    edits: TextEdit[],
-    timeoutMs: number,
-    startAt: number,
-    signal?: AbortSignal,
-  ): Promise<RemoteEditResult> {
+  private validateShellEdit(edits: TextEdit[]): void {
     if (edits.length !== 1) {
       throw new TransferError(
         'Only sed is available remotely and it does not support multiple edits; install python3 or split this into single-edit operations',
@@ -485,56 +395,11 @@ export class RemoteEdit {
       )
     }
     const { oldText, newText } = edits[0]!
-    if (!oldText) {
-      throw new TransferError('oldText must not be empty', 400)
-    }
-    if (oldText.includes('\n') || oldText.includes('\r') || newText.includes('\n') || newText.includes('\r')) {
+    if (/[\r\n]/.test(oldText + newText)) {
       throw new TransferError('Only sed is available remotely and it does not support replacements containing newlines; install python3', 400)
     }
-
-    const quoted = shellQuote(pathClean)
-    const token = crypto.randomUUID().replace(/-/g, '')
-    const tmp = `/tmp/.shellink-edit-${token}`
-    const oldB64 = Buffer.from(oldText, 'utf-8').toString('base64')
-    const newEsc = escapeSedReplacement(newText)
-    const oldEsc = escapeSedReplacement(oldText)
-
-    // 用 python-free 方式：把 oldText 经 base64 落到临时文件，再用 grep -F -c 计次
-    const remaining = Math.max(timeoutMs - (Date.now() - startAt), 10_000)
-    const decoder = await this.probeDecoder(session, remaining, signal)
-    const oldEncoded = decoder === 'xxd' ? Buffer.from(oldText, 'utf-8').toString('hex') : oldB64
-    const decodeOld = decoder === 'openssl'
-      ? 'openssl base64 -d -A'
-      : decoder === 'base64'
-        ? 'base64 -d'
-        : decoder === 'python3'
-          ? `python3 -c ${shellQuote('import sys,base64; sys.stdout.buffer.write(base64.b64decode(sys.stdin.buffer.read()))')}`
-          : 'xxd -r -p'
-    const cmd = [
-      `OLD=$(printf '%s' ${shellQuote(oldEncoded)} | ${decodeOld})`,
-      `if [ ! -f ${quoted} ]; then echo SP_EDIT:err:missing:file not found; exit 0; fi`,
-      `if [ ! -r ${quoted} ] || [ ! -w ${quoted} ]; then echo SP_EDIT:err:io:file not readable/writable; exit 0; fi`,
-      // grep -F -c：固定字符串计数；无匹配时部分 grep 返回 exit 1，用 || true
-      `CNT=$(grep -F -c -- "$OLD" ${quoted} 2>/dev/null || true)`,
-      `CNT=\${CNT:-0}`,
-      `if [ "$CNT" = "0" ]; then echo SP_EDIT:err:not_found:Could not find the exact text; exit 0; fi`,
-      `if [ "$CNT" != "1" ]; then echo SP_EDIT:err:duplicate:Found $CNT occurrences\\; oldText must be unique; exit 0; fi`,
-      `sed ${shellQuote(`s|${oldEsc}|${newEsc}|`)} ${quoted} > ${shellQuote(tmp)}`,
-      `if cmp -s ${quoted} ${shellQuote(tmp)}; then rm -f ${shellQuote(tmp)}; echo SP_EDIT:err:no_change:No changes made; exit 0; fi`,
-      `mv -f ${shellQuote(tmp)} ${quoted} 2>/dev/null || { cp ${shellQuote(tmp)} ${quoted} && rm -f ${shellQuote(tmp)}; }`,
-      `echo SP_EDIT:ok:1`,
-    ].join('; ')
-
-    const r = await this.execCapture(session, cmd, remaining, signal)
-    if (r.timedOut) throw new TransferError(signal?.aborted ? 'Edit canceled' : 'Remote edit timed out', signal?.aborted ? 499 : 504)
-    const parsed = parseEditResult(r.output)
-    if (!parsed.ok) throw mapEditError(parsed.code, parsed.message)
-    return {
-      ok: true,
-      path: pathClean,
-      engine: 'sed',
-      replaced: parsed.replaced,
-      durationMs: Date.now() - startAt,
+    if (oldText.includes('\0') || newText.includes('\0')) {
+      throw new TransferError('The shell edit engine cannot edit NUL bytes', 400)
     }
   }
 
@@ -544,6 +409,7 @@ export class RemoteEdit {
     edits: TextEdit[],
     timeoutMs = config.editTimeoutMs,
     signal?: AbortSignal,
+    onCommit?: (ms: number) => void,
   ): Promise<RemoteEditResult> {
     const pathClean = validateRemotePath(remotePath)
     if (!Array.isArray(edits) || edits.length === 0) {
@@ -562,25 +428,84 @@ export class RemoteEdit {
     this.assertReady(session)
 
     return this.opLock.withLock(session.id, async () => {
+      const previousSize = session.terminalSize
+      const budget = new OperationBudget('Edit', timeoutMs, signal)
+      budget.remaining()
+      const token = crypto.randomBytes(12).toString('hex')
+      const dest = pathClean.startsWith('/') ? pathClean : './' + pathClean
+      const stage = dest.slice(0, dest.lastIndexOf('/') + 1) + '.shellink-edit-' + token
+      const files: string[] = []
+      let interrupted = false
+      let committed = false
       session.beginInternal()
       try {
-        const startAt = Date.now()
-        const engine = await this.probeEngine(session, timeoutMs, signal)
+        const engine = await this.probeEngine(session, budget.remaining(), signal)
+        this.assertReady(session)
+        if (engine === 'sed') this.validateShellEdit(edits)
+        if (engine !== 'sed') {
+          await this.widenPty(session, budget.remaining(), signal)
+          const echo = await this.execCapture(session, 'stty -echo 2>/dev/null || true', Math.min(10_000, budget.remaining()), signal)
+          if (echo.timedOut) throw new TransferError('Remote edit timed out', 504)
+          this.assertReady(session)
+        }
+        const decoder = await this.probeDecoder(session, budget.remaining(), signal)
         this.assertReady(session)
 
-        if (engine === 'python3' || engine === 'python') {
-          return await this.runPythonEdit(session, engine, pathClean, edits, timeoutMs, startAt, signal)
+        const script = `/tmp/spe${token}.${engine === 'sed' ? 'sh' : 'py'}`
+        files.push(script, script + '.b64', stage)
+        const source = engine === 'sed'
+          ? shellEditScript(pathClean, edits[0]!.oldText, edits[0]!.newText, stage)
+          : PYTHON_EDIT_SCRIPT
+        await this.writeRemoteBase64File(session, script, Buffer.from(source), budget, decoder)
+        let prepare = `/bin/sh ${shellQuote(script)}`
+        if (engine !== 'sed') {
+          const payload = `/tmp/spe${token}.json`
+          files.push(payload, payload + '.b64')
+          const bytes = Buffer.from(JSON.stringify({ path: pathClean, edits, stage }))
+          await this.writeRemoteBase64File(session, payload, bytes, budget, decoder)
+          prepare = `${engine} ${shellQuote(script)} < ${shellQuote(payload)}`
         }
-        return await this.runSedEdit(session, pathClean, edits, timeoutMs, startAt, signal)
+
+        // A slow script may only produce a candidate. Commit separately,
+        // after validating the result and checking the caller's deadline.
+        // The previous marker precedes its prompt. Consume that transition
+        // first so it cannot finish the wait for a slower Python process.
+        if (session.state !== 'WAITING_INPUT') {
+          const prompt = await session.waitForStable(budget.remaining(), { signal, acceptIdle: false })
+          if (prompt.timedOut) {
+            budget.remaining()
+            throw new TransferError('Remote edit timed out', 504)
+          }
+        }
+        this.assertReady(session)
+        const r = await this.execCapture(session, prepare, budget.remaining(), signal)
+        if (r.timedOut) throw new TransferError('Remote edit timed out', 504)
+        const parsed = parseEditResult(r.output)
+        if (!parsed.ok) throw mapEditError(parsed.code, parsed.message)
+        const marker = `SP_EDIT_MOVED_${token}`
+        await this.sendAndConfirm(session, commitEdit(pathClean, stage, marker), marker, budget, onCommit)
+        committed = true
+        return { ok: true, path: pathClean, engine, replaced: parsed.replaced, durationMs: Date.now() - budget.start }
+      } catch (error) {
+        interrupted = error instanceof TransferError && [499, 504].includes(error.statusCode)
+        throw error
       } finally {
-        // Clear buffered OSC junk, leave the internal region, then restore echo
-        // publicly so the prompt is visible again in Web/history.
-        session.discardPendingLine()
-        session.endInternal()
-        if (!session.isClosed() && session.state !== 'DISCONNECTED') {
-          await this.execCapture(session, 'stty echo 2>/dev/null || true', 10_000, signal).catch(() => {})
+        if (!session.isClosed()) {
+          try {
+            if (interrupted) session.write('\u0003')
+            session.discardPendingLine()
+            if (files.length) session.write(`rm -f ${files.map(shellQuote).join(' ')}\n`)
+          } catch { /* session closed */ }
+        }
+        if (!session.isClosed()) session.restoreSize(previousSize)
+        if (committed) await restoreTransferPrompt(session, this.historySource, budget)
+        else {
+          session.endInternal()
+          if (!session.isClosed() && session.state !== 'DISCONNECTED') {
+            await this.execCapture(session, 'stty echo 2>/dev/null || true', budget.cleanupMs()).catch(() => {})
+          }
         }
       }
-    })
+    }, undefined, 'transfer', signal)
   }
 }

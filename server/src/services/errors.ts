@@ -4,6 +4,7 @@ import { TransferError } from '../core/TransferError.js'
 export function asAppError(error: unknown, fallback = 'Operation failed'): AppError {
   if (error instanceof AppError) return error
   if (error instanceof TransferError) {
+    if (error.statusCode === 504) return new AppError(RpcErrorCode.TIMEOUT, error.message, 504, error.details)
     const code = error.statusCode === 404
       ? RpcErrorCode.NOT_FOUND
       : error.statusCode === 409

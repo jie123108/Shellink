@@ -1,10 +1,17 @@
 import { eq } from 'drizzle-orm'
+import { z } from 'zod'
 import { AppError, RpcErrorCode, sessionCreateSchema, sessionDownloadStartSchema, sessionEditStartSchema, sessionExecCancelSchema, sessionExecSchema, sessionExecStartSchema, sessionExecStatusSchema, sessionHistorySchema, sessionInputSchema, sessionModeSchema, sessionRecordsPurgeSchema, sessionUploadStartSchema } from '@shellink/protocol'
 import { config } from '../config.js'
 import { collapseBase64Payloads } from '../core/collapseBase64.js'
 import { sessionManager } from '../core/SessionManager.js'
 import { db, schema } from '../db/index.js'
 import { asAppError } from './errors.js'
+
+const historyPageSchema = z.object({
+  before: z.coerce.number().int().positive().optional(),
+  snapshot: z.coerce.number().int().nonnegative().optional(),
+  limit: z.coerce.number().int().min(1).max(500).default(200),
+})
 
 export class SessionService {
   list() { return sessionManager.list() }
@@ -20,7 +27,7 @@ export class SessionService {
 
   state(id: string) {
     const live = sessionManager.get(id)
-    if (live) return { id, state: live.state, mode: live.mode, lastSeq: live.lastSeq, recentOutput: live.recentOutput(), active: true }
+    if (live) return { id, state: live.state, mode: live.mode, lastSeq: live.lastSeq, recentOutput: live.recentOutput(), active: true, ...live.terminalSize }
     const row = db.select().from(schema.sessions).where(eq(schema.sessions.id, id)).get()
     if (!row) throw new AppError(RpcErrorCode.NOT_FOUND, 'Session not found', 404)
     return { id, state: 'DISCONNECTED', mode: row.mode, closeReason: row.closeReason, exitCode: row.exitCode, active: false }
@@ -34,6 +41,15 @@ export class SessionService {
       includeInternal: parsed.data.includeInternal,
     })
     return { cursor: result.cursor, text: collapseBase64Payloads(result.text) }
+  }
+
+  historyPage(id: string, query: unknown) {
+    const parsed = historyPageSchema.safeParse(query)
+    if (!parsed.success) throw new AppError(RpcErrorCode.INVALID_REQUEST, 'Invalid history page', 400)
+    this.assertRecord(id)
+    const { before, snapshot, limit } = parsed.data
+    const page = sessionManager.historyPage(id, limit, before, snapshot)
+    return { ...page, text: collapseBase64Payloads(page.text) }
   }
 
   rawHistory(id: string) {
@@ -138,8 +154,8 @@ export class SessionService {
     else sessionManager.writeInput(session, data, false)
   }
 
-  resize(id: string, cols: number, rows: number): void {
-    this.live(id).resize(cols, rows)
+  resize(id: string, cols: number, rows: number, connection: object): void {
+    this.live(id).resizeFrom(connection, cols, rows)
   }
 
   close(id: string) {

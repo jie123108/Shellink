@@ -33,6 +33,7 @@ describe('FileTransfer upload scripted', () => {
 
       const data = Buffer.from('hi')
       const encoded = codecName === 'xxd' ? data.toString('hex') : data.toString('base64')
+      let echoRestored = false
       const origWrite = s.write.bind(s)
       s.write = (chunk: string, opts?) => {
         origWrite(chunk, opts)
@@ -40,7 +41,17 @@ describe('FileTransfer upload scripted', () => {
           queueMicrotask(() => s.feed(`SP_CODEC:${codecName}\n$ `))
           return
         }
-        if (chunk.includes('stty cols') || chunk.includes('stty -echo') || chunk.includes('stty echo')) {
+        if (chunk.includes('stty echo')) {
+          // SIGWINCH or the preceding mv can redraw the old prompt first.
+          queueMicrotask(() => { s.feed('$ '); s.forceState('WAITING_INPUT') })
+          setTimeout(() => {
+            echoRestored = true
+            s.feed('\n' + extractEchoProofMarker(chunk) + '\n$ ')
+            s.forceState('WAITING_INPUT')
+          }, 60)
+          return
+        }
+        if (chunk.includes('stty cols') || chunk.includes('stty -echo')) {
           queueMicrotask(() => s.feed('$ '))
           return
         }
@@ -62,6 +73,10 @@ describe('FileTransfer upload scripted', () => {
 
       try {
         const meta = await ft.upload(s, '/tmp/u.txt', data, { timeoutMs: 5_000 })
+        expect(echoRestored).toBe(true)
+        expect(s.state).toBe('WAITING_INPUT')
+        expect(s.isInternal()).toBe(false)
+        expect(s.recentOutput()).not.toContain('SP_READY_')
         expect(meta.size).toBe(2)
         expect(meta.codec).toBe(codecName)
       } finally {

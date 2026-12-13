@@ -24,6 +24,12 @@ The GitHub Release body is generated from the matching section in this file
 
 ### Removed
 
+## [0.2.6] - 2026-12-13
+
+- Uploads verify SHA-256 on the remote host before replacing files. Failed edits preserve the original.
+- Background jobs now isolate command output and cancellation, with more reliable completion detection.
+- The TUI and Web UI reconnect more reliably and fit smaller screens. The Web UI also restores tabs on reload and adds searchable history.
+
 ## [0.2.5] - 2026-12-08
 
 If the Unix socket or its directory disappears, the running daemon checks the path once a second and restores it. CLI clients can reconnect to the same daemon, and active SSH and `expect` sessions keep running.

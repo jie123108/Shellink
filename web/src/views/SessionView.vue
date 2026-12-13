@@ -1,8 +1,8 @@
 <script setup lang="ts">
-import { ref, computed, watch } from 'vue'
+import { ref, watch, nextTick, onMounted, onBeforeUnmount } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
-import { NTabs, NTab, NModal, NSelect, useMessage } from 'naive-ui'
-import { api, type SessionSummary, type Profile } from '../api'
+import { ArrowLeft, Plus, X } from '@lucide/vue'
+import CreateSessionModal from '../components/CreateSessionModal.vue'
 import { useTabsStore } from '../stores/tabs'
 import { useSessionsStore } from '../stores/sessions'
 import SessionTerminal from '../components/SessionTerminal.vue'
@@ -10,15 +10,11 @@ import { useI18n } from 'vue-i18n'
 
 const route = useRoute()
 const router = useRouter()
-const message = useMessage()
 const tabsStore = useTabsStore()
 const sessionsStore = useSessionsStore()
 const { t } = useI18n()
 
 const showCreate = ref(false)
-const creating = ref(false)
-const selectedProfile = ref<string | null>(null)
-const profiles = ref<Profile[]>([])
 
 const STATE_DOT: Record<string, string> = {
   CONNECTING: 'var(--warning)',
@@ -28,14 +24,6 @@ const STATE_DOT: Record<string, string> = {
   DISCONNECTED: 'var(--text-muted)',
 }
 
-const profileOptions = computed(() =>
-  profiles.value.map((p) => {
-    const target =
-      p.connectType === 'command' ? (p.command ?? 'command') : `${p.username}@${p.host}`
-    return { label: `${p.name} (${target})`, value: p.id }
-  }),
-)
-
 function tabState(id: string): string {
   return sessionsStore.stateOf(id) ?? 'WAITING_INPUT'
 }
@@ -44,27 +32,32 @@ function stateColor(id: string): string {
   return STATE_DOT[tabState(id)] ?? STATE_DOT.WAITING_INPUT!
 }
 
-async function resolveTitle(id: string) {
-  try {
-    const sessions = await api<SessionSummary[]>('/sessions')
-    const s = sessions.find((x) => x.id === id)
-    if (s) tabsStore.setTitle(id, s.profileName)
-  } catch {
-    /* A title lookup failure must not prevent use of the workspace. */
-  }
-}
+const tabList = ref<HTMLElement>()
 
 watch(
   () => route.params.id,
-  (id) => {
+  id => {
     if (typeof id !== 'string' || !id) return
-    const known = tabsStore.tabs.some((tab) => tab.id === id)
-    tabsStore.open(id)
-    if (!known) resolveTitle(id)
+    tabsStore.open(id, sessionsStore.byId.get(id)?.profileName)
     void sessionsStore.init()
   },
   { immediate: true },
 )
+
+watch(
+  () => sessionsStore.ready && sessionsStore.sessions,
+  sessions => { if (sessions) tabsStore.sync(sessions) },
+  { immediate: true },
+)
+
+function revealTab() {
+  tabList.value?.querySelector('.active')?.scrollIntoView({ inline: 'nearest', block: 'nearest' })
+}
+
+watch([() => tabsStore.activeId, () => tabsStore.labels], () => void nextTick(revealTab), { immediate: true })
+const tabResize = new ResizeObserver(revealTab)
+onMounted(() => { if (tabList.value) tabResize.observe(tabList.value) })
+onBeforeUnmount(() => tabResize.disconnect())
 
 function onSwitch(id: string | number) {
   const sid = String(id)
@@ -81,61 +74,29 @@ function onClose(id: string | number) {
   }
 }
 
-async function openCreate() {
-  showCreate.value = true
-  if (profiles.value.length === 0) {
-    profiles.value = await api<Profile[]>('/profiles')
-  }
-}
-
-async function createSession() {
-  if (!selectedProfile.value) return
-  creating.value = true
-  try {
-    const res = await api<{ id: string }>('/sessions', {
-      method: 'POST',
-      body: { profileId: selectedProfile.value },
-    })
-    const profile = profiles.value.find((p) => p.id === selectedProfile.value)
-    tabsStore.open(res.id, profile?.name)
-    showCreate.value = false
-    await sessionsStore.refresh()
-    router.replace(`/sessions/${res.id}`)
-  } catch (e) {
-    message.error((e as Error).message)
-  } finally {
-    creating.value = false
-  }
-}
 </script>
 
 <template>
   <div class="workspace">
     <div class="tabbar">
       <button type="button" class="back-btn" :title="t('common.back')" @click="router.push('/')">
-        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-          <path d="M19 12H5" />
-          <path d="M11 18l-6-6 6-6" />
-        </svg>
+        <ArrowLeft :size="16" aria-hidden="true" />
       </button>
-      <NTabs
-        type="card"
-        size="small"
-        closable
-        addable
-        :value="tabsStore.activeId"
-        class="tabs"
-        @update:value="onSwitch"
-        @close="onClose"
-        @add="openCreate"
-      >
-        <NTab v-for="tab in tabsStore.tabs" :key="tab.id" :name="tab.id">
-          <span class="session-tab-label">
+      <div ref="tabList" class="tabs">
+        <div v-for="tab in tabsStore.labels" :key="tab.id" class="session-tab" :class="{ active: tab.id === tabsStore.activeId }">
+          <button type="button" class="session-tab-label" :title="tab.title + ' · ' + tab.id" :aria-current="tab.id === tabsStore.activeId ? 'page' : undefined" @click="onSwitch(tab.id)">
             <span class="state-dot" :style="{ background: stateColor(tab.id) }" />
             <span class="label">{{ tab.title }}</span>
-          </span>
-        </NTab>
-      </NTabs>
+            <code v-if="tab.suffix">{{ tab.suffix }}</code>
+          </button>
+          <button type="button" class="close-tab" :aria-label="t('session.closeTab', { id: tab.id })" :title="t('session.closeTab', { id: tab.id })" @click="onClose(tab.id)">
+            <X :size="14" aria-hidden="true" />
+          </button>
+        </div>
+      </div>
+      <button type="button" class="back-btn" :title="t('session.newSession')" @click="showCreate = true">
+        <Plus :size="17" aria-hidden="true" />
+      </button>
     </div>
 
     <div class="panes">
@@ -148,24 +109,7 @@ async function createSession() {
       />
     </div>
 
-    <NModal
-      v-model:show="showCreate"
-      preset="dialog"
-      :title="t('session.newSession')"
-      :positive-text="t('common.create')"
-      :negative-text="t('common.cancel')"
-      :loading="creating"
-      @positive-click="createSession"
-    >
-      <NSelect
-        v-model:value="selectedProfile"
-        :options="profileOptions"
-        filterable
-        clearable
-        :placeholder="t('session.profileSearch')"
-        style="margin-top: 12px"
-      />
-    </NModal>
+    <CreateSessionModal v-if="showCreate" replace @close="showCreate = false" />
   </div>
 </template>
 
@@ -202,39 +146,40 @@ async function createSession() {
 }
 .back-btn:hover { opacity: 1; }
 .tabs {
-  flex: 1;
+  display: flex;
   min-width: 0;
+  gap: 4px;
+  align-items: flex-start;
+  padding-top: 4px;
+  overflow-x: auto;
+  scrollbar-width: thin;
 }
-.tabs :deep(.n-tabs-nav) {
-  --n-tab-gap: 2px;
-  height: 42px;
-  padding-top: 5px;
-  box-sizing: border-box;
-  border-bottom: none !important;
-}
-.tabs :deep(.n-tabs-tab) {
-  background: transparent !important;
-  border-color: transparent !important;
-  color: var(--text-muted) !important;
-  border-radius: var(--radius-md) var(--radius-md) 0 0 !important;
+.session-tab {
+  flex: none;
+  display: flex;
+  align-items: center;
   height: 32px;
-  max-width: 200px;
-}
-.tabs :deep(.n-tabs-tab--active) {
-  background: var(--terminal-bg) !important;
-  color: var(--terminal-fg) !important;
-  border-color: var(--terminal-line) !important;
-  font-weight: 600;
-}
-.tabs :deep(.n-tabs-tab__close) {
+  border: 1px solid transparent;
+  border-radius: var(--radius-md) var(--radius-md) 0 0;
   color: var(--terminal-fg);
 }
-.session-tab-label {
-  display: inline-flex;
-  align-items: center;
-  gap: 8px;
-  max-width: 160px;
+.session-tab.active {
+  background: var(--terminal-bg);
+  border-color: var(--terminal-line);
+  font-weight: 600;
 }
+.session-tab button {
+  padding: 0 8px;
+  height: 100%;
+  background: none;
+  border: 0;
+  cursor: pointer;
+}
+.session-tab button:hover { background: color-mix(in srgb, var(--terminal-fg) 12%, transparent); }
+.tabbar button:focus-visible { outline: 2px solid var(--terminal-cursor); outline-offset: -2px; }
+.session-tab-label { max-width: min(192px, 100vw - 124px); font-size: 13px; }
+.session-tab-label code { font-size: 11px; }
+.close-tab { display: inline-flex; align-items: center; }
 .session-tab-label .state-dot {
   width: 6px;
   height: 6px;

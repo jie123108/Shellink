@@ -17,6 +17,7 @@ export interface SshSessionConfig extends BaseSessionConfig {
 
 /** SSH session using ssh2 with authentication handling and the BaseSession output pipeline. */
 export class SshSession extends BaseSession {
+  override readonly transferLinesPerWrite = 32
   readonly cfg: SshSessionConfig
 
   private client: Client

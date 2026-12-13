@@ -55,11 +55,19 @@ export class ApiError extends Error {
   }
 }
 
+export function uiRoute(value: unknown): string {
+  if (typeof value !== 'string') return '/'
+  const route = value.startsWith(UI_PREFIX + '/') ? value.slice(UI_PREFIX.length) : value
+  if (!route.startsWith('/') || route.startsWith('//') || route.includes('\\') || /^\/login(?:[/?#]|$)/.test(route)) return '/'
+  return route
+}
+
 async function handleAuth(res: Response): Promise<void> {
   if (res.status === 401) {
     clearToken()
     if (!isLocalBrowserHost() && !window.location.pathname.startsWith(`${UI_PREFIX}/login`)) {
-      const redirect = encodeURIComponent(window.location.pathname + window.location.search)
+      const { pathname, search, hash } = window.location
+      const redirect = encodeURIComponent(uiRoute(pathname + (search || '') + (hash || '')))
       window.location.href = `${UI_PREFIX}/login?redirect=${redirect}`
     }
     throw new ApiError(401, i18n.global.t('api.unauthorized'))
@@ -111,6 +119,17 @@ export interface UploadFileResult {
   durationMs: number
 }
 
+export function downloadName(header: string, remotePath: string): string {
+  const encoded = /(?:^|;)\s*filename\*=UTF-8'[^']*'([^;]+)/i.exec(header)?.[1]
+  let name = ''
+  if (encoded) {
+    try { name = decodeURIComponent(encoded.trim()) } catch { /* use the compatibility name */ }
+  }
+  name ||= /(?:^|;)\s*filename="([^"]+)"/i.exec(header)?.[1] || remotePath
+  const base = name.split(/[/\\]/).pop()?.replace(/[\x00-\x1f\x7f]/g, '_')
+  return !base || base === '.' || base === '..' ? 'download' : base
+}
+
 /** Download a remote file; the response body contains raw bytes. */
 export async function downloadSessionFile(
   sessionId: string,
@@ -126,8 +145,7 @@ export async function downloadSessionFile(
     throw new ApiError(res.status, await readErrorMessage(res))
   }
   const cd = res.headers.get('Content-Disposition') ?? ''
-  const m = /filename="([^"]+)"/.exec(cd)
-  const filename = m?.[1] || remotePath.split('/').pop() || 'download'
+  const filename = downloadName(cd, remotePath)
   return {
     data: await res.arrayBuffer(),
     filename,

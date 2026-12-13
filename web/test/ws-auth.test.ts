@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { openWebSocket } from '../src/api'
+import { downloadName, openWebSocket, uiRoute } from '../src/api'
 
 vi.mock('../src/i18n', () => ({ i18n: { global: { t: (key: string) => key } } }))
 
@@ -17,6 +17,21 @@ beforeEach(() => {
 })
 
 afterEach(() => { vi.unstubAllGlobals(); vi.clearAllMocks() })
+
+it.each(['北京.txt', '上海.txt', '测试 "内容".txt'])('uses UTF-8 filenames for %s', name => {
+  const cd = `attachment; filename="__.txt"; filename*=UTF-8''${encodeURIComponent('../folder/' + name)}`
+  expect(downloadName(cd, 'fallback')).toBe(name)
+  expect(downloadName(`attachment; filename="ok.txt"; filename*=UTF-8''%FF`, 'fallback')).toBe('ok.txt')
+})
+
+it('keeps local route queries and fragments through login, including old links with a UI prefix', () => {
+  const path = '/sessions/abc/history?highlight=a%3Db#row'
+  expect(uiRoute('/shellink/ui' + path)).toBe(path)
+  expect(uiRoute(path)).toBe(path)
+  for (const value of [undefined, ['/profiles'], '//outside', '/login?redirect=/', '/shellink/ui//outside']) {
+    expect(uiRoute(value)).toBe('/')
+  }
+})
 
 describe('WebSocket ticket exchange', () => {
   it('sends the long-lived token only via HTTP and the ticket only via subprotocol', async () => {

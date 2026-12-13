@@ -32,6 +32,11 @@ export function registerSessionRoutes(app: FastifyInstance): void {
   app.get('/api/sessions/:id/state', async (req, reply) => {
     try { return sessionService.state((req.params as { id: string }).id) } catch (error) { return sendError(reply, error) }
   })
+  app.get('/api/sessions/:id/history/page', async (req, reply) => {
+    try {
+      return sessionService.historyPage((req.params as { id: string }).id, req.query)
+    } catch (error) { return sendError(reply, error) }
+  })
   app.get('/api/sessions/:id/history', async (req, reply) => {
     const id = (req.params as { id: string }).id
     const query = req.query as { since?: string; limit?: string; includeInternal?: string }
@@ -92,9 +97,9 @@ export function registerSessionRoutes(app: FastifyInstance): void {
     if (!query.path?.trim()) return reply.code(400).send({ error: 'Missing query parameter: path' })
     try {
       const result = await sessionService.download(id, query.path, timeout(query.timeoutMs, config.transferTimeoutMs))
-      const filename = sessionManager.fileTransfer.basenameForDisposition(result.remotePath)
+      const disposition = sessionManager.fileTransfer.downloadDisposition(result.remotePath)
       return reply.header('Content-Type', 'application/octet-stream')
-        .header('Content-Disposition', `attachment; filename="${filename}"`)
+        .header('Content-Disposition', disposition)
         .header('Content-Length', String(result.size)).header('X-Shellink-Path', encodeURIComponent(result.remotePath))
         .header('X-Shellink-Size', String(result.size)).header('X-Shellink-SHA256', result.sha256)
         .header('X-Shellink-Codec', result.codec).header('X-Shellink-Duration-Ms', String(result.durationMs)).send(result.data)

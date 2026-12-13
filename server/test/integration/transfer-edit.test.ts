@@ -34,8 +34,27 @@ describe('sessions transfer and edit', () => {
     await app.close()
   })
 
+  it('rejects overlapping duplicate matches without changing any original bytes', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'sl-overlap-'))
+    const file = path.join(dir, 'original')
+    const input = Buffer.from('\ufeffaaa\r\n')
+    fs.writeFileSync(file, input)
+    try {
+      const edit = await client.edit(sid, file, [{ oldText: 'aa', newText: 'X' }])
+      expect(edit.status, JSON.stringify(edit.json)).toBe(400)
+      expect(JSON.stringify(edit.json)).toMatch(/unique/)
+      expect(fs.readFileSync(file)).toEqual(input)
+      expect(fs.readdirSync(dir)).toEqual(['original'])
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true })
+    }
+  }, 30_000)
+
   it('upload download edit and remove record', async () => {
     const remotePath = `/tmp/sp-int-${crypto.randomBytes(3).toString('hex')}.txt`
+    const size = async () => ((await client.exec(sid, 'stty size')).json as { output: string }).output.match(/\b\d+ \d+\b/)?.[0]
+    const before = await size()
+    expect(before).toBeTruthy()
     const payload = Buffer.from('alpha-content-line\n')
     const sha = crypto.createHash('sha256').update(payload).digest('hex')
 
@@ -43,22 +62,18 @@ describe('sessions transfer and edit', () => {
     expect(up.status).toBe(200)
     expect((up.json as { ok: boolean }).ok).toBe(true)
 
+    expect(await size()).toBe(before)
     const down = await client.download(sid, remotePath)
     expect(down.status).toBe(200)
     expect(down.body.toString()).toBe(payload.toString())
 
-    // edit can be flaky on local bash PTY (heredoc/base64); assert upload/download first
     const edit = await client.edit(sid, remotePath, [
       { oldText: 'alpha-content-line', newText: 'beta-content-line' },
     ])
-    if (edit.status === 200) {
-      expect((edit.json as { replaced: number }).replaced).toBe(1)
-      const cat = await client.exec(sid, `cat ${remotePath}`)
-      expect((cat.json as { output: string }).output).toContain('beta-content-line')
-    } else {
-      // Still exercise the route; e2e docker target covers successful edit
-      expect([400, 502, 504]).toContain(edit.status)
-    }
+    expect(edit.status, JSON.stringify(edit.json)).toBe(200)
+    expect((edit.json as { replaced: number }).replaced).toBe(1)
+    expect(fs.readFileSync(remotePath, 'utf8')).toBe('beta-content-line\n')
+    expect(await size()).toBe(before)
 
     await client.exec(sid, `rm -f ${remotePath}`)
 
@@ -137,8 +152,8 @@ describe('sessions transfer and edit', () => {
     }
     expect(done).toBe(true)
     const editFinal = await client.execStatus(sid, editJobId, 0, 0)
-    // edit may fail on local bash PTY (sed/python quirks); accept DONE or FAILED
-    expect(['DONE', 'FAILED']).toContain((editFinal.json as { job: { status: string } }).job.status)
+    expect((editFinal.json as { job: { status: string } }).job.status).toBe('DONE')
+    expect(fs.readFileSync(remotePath, 'utf8')).toContain('detach-edited-payload')
 
     await client.exec(sid, `rm -f ${remotePath}`)
   }, 90_000)

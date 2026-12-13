@@ -49,7 +49,7 @@ export class RpcDispatcher {
         case 'sessions.upload': return await sessionService.upload(params.id, params.path, Buffer.from(params.data), { timeoutMs: params.timeoutMs, expectedSha256: params.sha256 })
         case 'sessions.edit': return await sessionService.edit(params.id, params.path, params.edits, params.timeoutMs)
         case 'sessions.mode': return sessionService.mode(params)
-        case 'sessions.resize': sessionService.resize(params.id, params.cols, params.rows); return { ok: true }
+        case 'sessions.resize': sessionService.resize(params.id, params.cols, params.rows, sink); return { ok: true }
         case 'sessions.close': return sessionService.close(params.id)
         case 'sessions.removeRecord': return sessionService.removeRecord(params.id)
         case 'webhooks.list': return webhookService.list()

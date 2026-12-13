@@ -1,46 +1,12 @@
 import crypto from 'node:crypto'
-import { execSync } from 'node:child_process'
-import path from 'node:path'
-import { fileURLToPath } from 'node:url'
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 import type { FastifyInstance } from 'fastify'
 import { buildApp } from '../../src/app.js'
 import { setupWsGateway } from '../../src/ws/gateway.js'
 import { config } from '../../src/config.js'
 import { TestClient, waitForState } from '../helpers/client.js'
+import { hasDocker, composeUp, composeDown } from '../helpers/dockerCompose.js'
 import { resetDb } from '../helpers/resetDb.js'
-
-const __dirname = path.dirname(fileURLToPath(import.meta.url))
-const serverRoot = path.resolve(__dirname, '../..')
-
-function dockerAvailable(): boolean {
-  try {
-    execSync('docker info', { stdio: 'ignore' })
-    return true
-  } catch {
-    return false
-  }
-}
-
-function composeUp(): void {
-  execSync('docker compose -f test/docker/docker-compose.yml up -d --build --wait', {
-    cwd: serverRoot,
-    stdio: 'inherit',
-  })
-}
-
-function composeDown(): void {
-  try {
-    execSync('docker compose -f test/docker/docker-compose.yml down -v', {
-      cwd: serverRoot,
-      stdio: 'ignore',
-    })
-  } catch {
-    // ignore
-  }
-}
-
-const hasDocker = dockerAvailable()
 
 describe.skipIf(!hasDocker)('e2e extreme scenarios', () => {
   let app: FastifyInstance
@@ -48,7 +14,7 @@ describe.skipIf(!hasDocker)('e2e extreme scenarios', () => {
   let sid: string
 
   beforeAll(async () => {
-    composeUp()
+    await composeUp()
     resetDb()
     app = await buildApp({ logger: false, skipMarkStale: true })
     await app.listen({ port: 0, host: '127.0.0.1' })
@@ -75,7 +41,7 @@ describe.skipIf(!hasDocker)('e2e extreme scenarios', () => {
     if (sid) await client.closeSession(sid).catch(() => {})
     resetDb()
     await app.close()
-    composeDown()
+    await composeDown()
   })
 
   it('exec emits 10000 lines of continuous output', async () => {
@@ -118,7 +84,9 @@ describe.skipIf(!hasDocker)('e2e extreme scenarios', () => {
     const sha = crypto.createHash('sha256').update(data).digest('hex')
     const remote = `/tmp/sp-5mb-${crypto.randomBytes(3).toString('hex')}.bin`
 
+    const started = Date.now()
     const up = await client.upload(sid, remote, data, { sha256: sha, timeoutMs: 120_000 })
+    expect(Date.now() - started).toBeLessThan(120_000)
     expect(up.status).toBe(200)
     expect((up.json as { size: number }).size).toBe(size)
     expect((up.json as { sha256: string }).sha256).toBe(sha)

@@ -27,6 +27,20 @@ describe('Runtime', () => {
     expect(true).toBe(true)
   })
 
+  it('waits for an active PTY to close before releasing SQLite', async () => {
+    const mod = await freshRuntimeModules()
+    const runtime = new mod.Runtime()
+    await runtime.start()
+    const { profileService } = await import('../../src/services/ProfileService.js')
+    const { sessionService } = await import('../../src/services/SessionService.js')
+    const { sessionManager } = await import('../../src/core/SessionManager.js')
+    const profile = profileService.create({ name: 'shutdown-with-pty', connectType: 'command', command: 'cat' })
+    const { id } = sessionService.create({ profileId: profile.id })
+    expect(sessionManager.get(id)?.isClosed()).toBe(false)
+    await runtime.stop()
+    expect(sessionManager.get(id)).toBeUndefined()
+  })
+
   it('marks stale sessions directly when HTTP is disabled', async () => {
     const mod = await freshRuntimeModules()
     mod.config.httpEnabled = false

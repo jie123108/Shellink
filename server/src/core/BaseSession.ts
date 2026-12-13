@@ -26,6 +26,8 @@ export abstract class BaseSession {
   mode: InteractionMode = 'AUTO'
   lastSeq = 0
   readonly createdAt = Date.now()
+  /** Local PTY queues need a chance to drain after each data line. */
+  readonly transferLinesPerWrite: number = 1
 
   protected closed = false
   private silenceTimer: NodeJS.Timeout | null = null
@@ -39,9 +41,13 @@ export abstract class BaseSession {
   /** Until the first prompt is seen, keep the session in CONNECTING. */
   protected loginPhase = true
   private promptRegex: RegExp
+  private primaryPrompt: string | undefined
+  private size: { cols: number; rows: number }
+  private resizeOwner?: { connection: object; previous: { cols: number; rows: number } }
 
   constructor(protected readonly base: BaseSessionConfig) {
     this.id = base.id
+    this.size = { cols: base.cols, rows: base.rows }
     this.promptRegex = base.promptRegex ? new RegExp(base.promptRegex) : DEFAULT_PROMPT_REGEX
   }
 
@@ -54,6 +60,32 @@ export abstract class BaseSession {
   abstract resize(cols: number, rows: number): void
 
   abstract close(reason?: string): void
+
+  get terminalSize() { return { ...this.size } }
+
+  applySize(cols: number, rows: number): void {
+    this.resize(cols, rows)
+    this.size = { cols, rows }
+  }
+
+  restoreSize(previous: { cols: number; rows: number }): void {
+    if (this.size.cols === previous.cols && this.size.rows === previous.rows) return
+    try { this.applySize(previous.cols, previous.rows) } catch { /* transport closed */ }
+  }
+
+  resizeFrom(connection: object, cols: number, rows: number): void {
+    if (this.mode !== 'MANUAL' || this.isInternal() || this.closed) return
+    if (this.resizeOwner && this.resizeOwner.connection !== connection) return
+    this.resizeOwner ??= { connection, previous: this.terminalSize }
+    this.applySize(cols, rows)
+  }
+
+  releaseSize(connection: object): void {
+    if (this.resizeOwner?.connection !== connection) return
+    const { cols, rows } = this.resizeOwner.previous
+    this.resizeOwner = undefined
+    if (!this.closed) this.applySize(cols, rows)
+  }
 
   /** Mark subsequent input/output as internal transfer/edit protocol traffic. */
   beginInternal(): void {
@@ -104,6 +136,7 @@ export abstract class BaseSession {
 
   setMode(mode: InteractionMode): void {
     if (this.mode === mode) return
+    if (mode === 'AUTO' && this.resizeOwner) this.releaseSize(this.resizeOwner.connection)
     this.mode = mode
     bus.emit('session.mode', { sessionId: this.id, mode })
   }
@@ -241,7 +274,15 @@ export abstract class BaseSession {
     if (this.closed) return
     const lines = this.recentPlain.split('\n')
     const lastLine = lines[lines.length - 1] ?? ''
-    const atPrompt = this.promptRegex.test(lastLine)
+    let atPrompt = this.promptRegex.test(lastLine)
+    if (atPrompt && !this.base.promptRegex) {
+      const line = lastLine.trimEnd()
+      // A percentage is common in no-newline progress output. A lone ">"
+      // after a shell prompt is PS2, but can also be a CLI's primary prompt.
+      if (/(?:^|[^\p{L}\d])\d+(?:[.,]\d+)?\s*%$/u.test(line)) atPrompt = false
+      if (line.trim() === '>' && !this.loginPhase && this.primaryPrompt !== '>') atPrompt = false
+      if (atPrompt) this.primaryPrompt = line.trim()
+    }
 
     if (this.loginPhase) {
       if (atPrompt) {

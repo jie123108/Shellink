@@ -78,6 +78,7 @@ export interface DaemonJobSnapshot {
   command: string | null
   remotePath: string | null
   startSeq: number
+  endSeq?: number | null
   startedAt: number
   endedAt: number | null
   timeoutMs: number
@@ -98,6 +99,7 @@ export interface ExecStatusResult {
   job: DaemonJobSnapshot
   output: string
   cursor: number
+  hasMore?: boolean
   done: boolean
 }
 

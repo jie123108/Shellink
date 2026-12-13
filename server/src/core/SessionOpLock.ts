@@ -7,7 +7,7 @@ export type SessionLockKind = 'exec' | 'transfer'
  * Input remains allowed under an exec lock for interactive reads; transfer locks allow only Ctrl+C.
  */
 export class SessionOpLock {
-  private locks = new Map<string, SessionLockKind>()
+  private locks = new Map<string, { kind: SessionLockKind; owner?: string | AbortSignal }>()
   private describeBusy?: (sessionId: string) => string
 
   isLocked(sessionId: string): boolean {
@@ -15,7 +15,11 @@ export class SessionOpLock {
   }
 
   kind(sessionId: string): SessionLockKind | undefined {
-    return this.locks.get(sessionId)
+    return this.locks.get(sessionId)?.kind
+  }
+
+  ownedBy(sessionId: string, owner: string | AbortSignal): boolean {
+    return this.locks.get(sessionId)?.owner === owner
   }
 
   /** Install a callback that produces a conflict message naming the currently running job, if any. */
@@ -28,16 +32,18 @@ export class SessionOpLock {
     fn: () => Promise<T>,
     busyMessage = 'This session is performing another operation; try again later',
     kind: SessionLockKind = 'transfer',
+    owner?: string | AbortSignal,
   ): Promise<T> {
     if (this.locks.has(sessionId)) {
       const message = this.describeBusy ? this.describeBusy(sessionId) : busyMessage
       throw new TransferError(message, 409)
     }
-    this.locks.set(sessionId, kind)
+    const lock = { kind, owner }
+    this.locks.set(sessionId, lock)
     try {
       return await fn()
     } finally {
-      this.locks.delete(sessionId)
+      if (this.locks.get(sessionId) === lock) this.locks.delete(sessionId)
     }
   }
 

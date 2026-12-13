@@ -3,6 +3,7 @@ import path from 'node:path'
 import { config } from '../config.js'
 import type { BaseSession } from './BaseSession.js'
 import type { SessionOpLock } from './SessionOpLock.js'
+import { OperationBudget } from './OperationBudget.js'
 import { TransferError } from './TransferError.js'
 
 export type TransferCodec = 'base64' | 'openssl' | 'python3' | 'xxd'
@@ -71,6 +72,23 @@ const CODECS: CodecSpec[] = [
 /** shell 单引号包裹，内部 ' 写成 '\'' */
 export function shellQuote(s: string): string {
   return `'${s.replace(/'/g, `'\\''`)}'`
+}
+
+/** The destination is never opened for writing. Run this in a subshell so
+ * a failed check cannot terminate the interactive login shell. */
+export function prepareUpload(
+  dest: string, tmp: string, encoded: string, decode: string, size: number, digest: string,
+): string {
+  return [
+    `(d=${shellQuote(dest)}; t=${shellQuote(tmp)}; umask 077`,
+    `[ ! -L "$d" ] && { [ ! -e "$d" ] || [ -f "$d" ]; }`,
+    `(set -C; : > "$t")`,
+    `{ [ ! -e "$d" ] || cp -p "$d" "$t"; }`,
+    decode,
+    `[ "$(wc -c < "$t")" -eq ${size} ]`,
+    `h=$(sha256sum < "$t" 2>/dev/null || shasum -a 256 < "$t" 2>/dev/null || openssl dgst -sha256 < "$t" 2>/dev/null || python3 -c 'import hashlib,sys;print(hashlib.sha256(sys.stdin.buffer.read()).hexdigest())' < "$t")`,
+    `case "$h" in *${digest}*) rm -f ${shellQuote(encoded)};; *) exit 1;; esac)`,
+  ].join(' && ')
 }
 
 function escapeRegExp(s: string): string {
@@ -189,6 +207,34 @@ export function lastLineMarker(
   return last
 }
 
+/** Ignore stale prompts from mv and SIGWINCH while restoring the interactive shell.
+ * A confirmed write must not be retried just because cleanup itself timed out. */
+export async function restoreTransferPrompt(
+  session: BaseSession, history: TransferHistorySource, budget: OperationBudget,
+): Promise<void> {
+  let prompt = ''
+  try {
+    if (session.isClosed()) return
+    const marker = `SP_READY_${crypto.randomBytes(10).toString('hex')}`
+    const since = session.lastSeq
+    const until = Date.now() + budget.cleanupMs()
+    session.discardPendingLine()
+    session.write(`stty echo 2>/dev/null || true; ${echoProofEcho(marker)}\n`)
+    while (Date.now() < until) {
+      const state = await session.waitForStable(until - Date.now(), { acceptIdle: false })
+      if (state.timedOut || state.state === 'DISCONNECTED') break
+      const { text } = history.history(session.id, since, 2048)
+      if (!hasMarkerLine(text, marker)) continue
+      prompt = text.slice(text.lastIndexOf(marker) + marker.length).replace(/^\r?\n/, '')
+      break
+    }
+  } catch { /* The file is committed even if the transport disappears during cleanup. */ }
+  finally {
+    session.endInternal()
+    if (!session.isClosed()) session.emitDisplayOutput('\r\n' + prompt)
+  }
+}
+
 export class FileTransfer {
   private codecCache = new Map<string, CodecSpec>()
 
@@ -212,7 +258,7 @@ export class FileTransfer {
   /** Widen local + remote PTY so long printf lines are not wrap-corrupted (spaces inserted). */
   private async widenPty(session: BaseSession, timeoutMs: number, signal?: AbortSignal): Promise<void> {
     try {
-      session.resize(10_000, 50)
+      session.applySize(10_000, 50)
     } catch {
       // ignore
     }
@@ -230,9 +276,11 @@ export class FileTransfer {
     timeoutMs: number,
     signal?: AbortSignal,
   ): Promise<{ output: string; timedOut: boolean; state: string }> {
+    if (signal?.aborted) throw new TransferError('Transfer canceled', 499)
     const startSeq = session.lastSeq
     session.write(command.endsWith('\n') || command.endsWith('\r') ? command : command + '\n')
-    const { state, timedOut } = await session.waitForStable(timeoutMs, { signal })
+    const { state, timedOut } = await session.waitForStable(timeoutMs, { signal, acceptIdle: false })
+    if (signal?.aborted) throw new TransferError('Transfer canceled', 499)
     const { text } = this.historySource.history(session.id, startSeq, 50_000)
     return { output: text, timedOut, state }
   }
@@ -261,18 +309,7 @@ export class FileTransfer {
       }
       // Staging acknowledges every chunk, so a local session pays this latency
       // hundreds of times: poll tightly at first, then back off for slow links.
-      await sleep(Date.now() - startedAt < 300 ? 4 : 40)
-    }
-  }
-
-  /** Poll until WAITING_INPUT so the next op does not hit a transient 409. */
-  private async settleWaitingInput(session: BaseSession, timeoutMs: number, signal?: AbortSignal): Promise<void> {
-    const deadline = Date.now() + timeoutMs
-    while (Date.now() < deadline) {
-      if (signal?.aborted) return
-      const state = session.state
-      if (state === 'WAITING_INPUT' || state === 'DISCONNECTED') return
-      await sleep(40)
+      await sleep(Math.min(deadline - Date.now(), Date.now() - startedAt < 300 ? 4 : 40))
     }
   }
 
@@ -283,15 +320,14 @@ export class FileTransfer {
    */
   private async finishInternalTransfer(
     session: BaseSession,
-    opts: { restoreEcho?: boolean; signal?: AbortSignal } = {},
+    opts: { restoreEcho?: boolean; budget?: OperationBudget } = {},
   ): Promise<void> {
     session.endInternal()
     if (opts.restoreEcho) {
       // Only needed after stty -echo uploads: drop OSC color replies etc. that
       // landed in the readline buffer, then restore echo so its prompt is public.
       session.discardPendingLine()
-      await this.execCapture(session, 'stty echo 2>/dev/null || true', 10_000, opts.signal).catch(() => {})
-      await this.settleWaitingInput(session, 5_000, opts.signal)
+      await this.execCapture(session, 'stty echo 2>/dev/null || true', opts.budget?.cleanupMs() ?? 600).catch(() => {})
     } else {
       // Download path has no stty -echo; inject a display-only break so the
       // next public prompt/command is not glued to the hidden region.
@@ -299,27 +335,12 @@ export class FileTransfer {
     }
   }
 
-  /**
-   * Send Ctrl+C and give the shell a moment to settle, then best-effort restore local
-   * echo and remove staging files. Must run before every upload error is thrown:
-   * a bash PS2 continuation (`>`) still satisfies the default prompt regex, so without
-   * this the session is silently left unusable and even the cleanup commands below
-   * would just become more PS2 continuation lines.
-   */
-  private async recoverPrompt(session: BaseSession, opts: { tempPaths?: string[] } = {}): Promise<void> {
+  private recoverPrompt(session: BaseSession, paths: string[]): void {
     if (session.isClosed() || session.state === 'DISCONNECTED') return
     try {
       session.write('\u0003')
-      await session.waitForStable(3_000)
-    } catch {
-      // best-effort
-    }
-    if (session.isClosed()) return
-    const cleanupCmds = [
-      'stty echo 2>/dev/null || true',
-      ...(opts.tempPaths ?? []).map((p) => `rm -f ${p} 2>/dev/null || true`),
-    ].join('; ')
-    await this.execCapture(session, cleanupCmds, 5_000).catch(() => {})
+      if (paths.length) session.write(`rm -f ${paths.join(' ')} 2>/dev/null || true\n`)
+    } catch { /* session closed */ }
   }
 
   /** Read back the staged base64 file's byte count via an echo-proof marker. */
@@ -362,12 +383,11 @@ export class FileTransfer {
     encoded: string,
     token: string,
     chunkSize: number,
-    timeoutMs: number,
-    startAt: number,
-    signal?: AbortSignal,
+    budget: OperationBudget,
   ): Promise<void> {
+    budget.remaining()
     session.write(`: > ${quotedB64}\n`)
-    await session.drain()
+    await budget.drain(session)
     let offset = 0
     let seq = 0
     while (offset < encoded.length) {
@@ -377,13 +397,55 @@ export class FileTransfer {
 
       const ack = `SP_S_${token}_${seq}`
       const ackSeq = session.lastSeq
+      budget.remaining()
       session.write(`printf '%s' '${chunk}' >> ${quotedB64}; ${echoProofEcho(ack)}\n`)
-      await session.drain()
-      const ackTimeout = Math.max(timeoutMs - (Date.now() - startAt), 10_000)
-      const acked = await this.waitForOutputMarker(session, ackSeq, ack, ackTimeout, signal)
-      if (acked.timedOut) {
-        throw new TransferError(signal?.aborted ? 'Upload canceled' : 'Upload decoding timed out', signal?.aborted ? 499 : 504)
+      await budget.drain(session)
+      await this.requireAck(session, ackSeq, ack, budget)
+    }
+  }
+
+  private async requireAck(session: BaseSession, since: number, ack: string, budget: OperationBudget) {
+    const result = await this.waitForOutputMarker(session, since, ack, budget.remaining(), budget.signal)
+    if (result.timedOut) {
+      budget.remaining('Upload decoding timed out')
+      throw new TransferError('Upload decoding timed out', 504)
+    }
+  }
+
+  /** Once the reader is ready, PTY input is data, never a burst of shell
+   * commands. Short lines avoid canonical line truncation. A batch is
+   * acknowledged before sending the next, even if the sink ran out of space. */
+  private async streamPayload(
+    session: BaseSession, file: string, encoded: string, token: string, budget: OperationBudget,
+  ) {
+    const ready = `SP_READ_${token}`
+    const end = `SP_END_${token}`
+    const start = session.lastSeq
+    budget.remaining()
+    session.write([
+      `(umask 077; exec 3> ${file} || exit 1; ${echoProofEcho(ready)}; `,
+      `while IFS= read -r line; do case "$line" in `,
+      `@${end}) break;; @SP_ACK_${token}_*) printf '\\n%s\\n' "\${line#@}";; `,
+      `*) printf '%s' "$line" >&3 || :;; esac; done); ${echoProofEcho(end)}\n`,
+    ].join(''))
+    await this.requireAck(session, start, ready, budget)
+
+    const batch = 32 * STAGING_CHUNK_BYTES
+    for (let offset = 0; offset < encoded.length; offset += batch) {
+      const limit = Math.min(offset + batch, encoded.length)
+      const stride = STAGING_CHUNK_BYTES * session.transferLinesPerWrite
+      for (let i = offset; i < limit; i += stride) {
+        const lines = encoded.slice(i, Math.min(i + stride, limit)).match(/.{1,768}/g)!
+        budget.remaining()
+        session.write(lines.join('\n') + '\n', { record: false })
+        await budget.drain(session)
+        if (i + stride < limit) await sleep(1)
       }
+      const ack = limit === encoded.length ? end : `SP_ACK_${token}_${offset}`
+      const since = session.lastSeq
+      budget.remaining()
+      session.write(`@${ack}\n`)
+      await this.requireAck(session, since, ack, budget)
     }
   }
 
@@ -398,28 +460,29 @@ export class FileTransfer {
     quotedB64: string,
     encoded: string,
     token: string,
-    timeoutMs: number,
-    startAt: number,
-    signal?: AbortSignal,
+    budget: OperationBudget,
   ): Promise<void> {
     const attempts = [{ chunkSize: STAGING_CHUNK_BYTES }, { chunkSize: 256 }]
     let lastError: TransferError | null = null
     for (let attempt = 0; attempt < attempts.length; attempt++) {
       const { chunkSize } = attempts[attempt]!
       try {
-        await this.burstWrite(session, quotedB64, encoded, token, chunkSize, timeoutMs, startAt, signal)
-        const size = await this.verifyStagedSize(session, quotedB64, timeoutMs, signal)
+        if (!attempt && encoded.length >= 32 * 1024) {
+          await this.streamPayload(session, quotedB64, encoded, token, budget)
+        } else {
+          await this.burstWrite(session, quotedB64, encoded, token, chunkSize, budget)
+        }
+        const size = await this.verifyStagedSize(session, quotedB64, budget.remaining(), budget.signal)
+        budget.remaining()
         if (size === encoded.length) return
         lastError = new TransferError(
           `Upload staging is corrupted (expected ${encoded.length} encoded bytes, got ${size ?? 'unknown'}); the PTY link may be unstable`,
           502,
         )
       } catch (err) {
-        lastError = err instanceof TransferError ? err : new TransferError(String(err), 502)
+        // A reader may still own stdin. Never feed shell commands into it.
+        throw err instanceof TransferError ? err : new TransferError(String(err), 502)
       }
-      // Restaging from scratch costs at least as long as the attempt that just
-      // failed, so only retry while the caller's budget can still absorb one.
-      if (signal?.aborted || Date.now() - startAt >= timeoutMs) break
     }
     throw lastError ?? new TransferError('Upload staging failed', 502)
   }
@@ -462,6 +525,37 @@ export class FileTransfer {
     return spec
   }
 
+  private async readDownload(
+    session: BaseSession, command: string, begin: string, end: string, budget: OperationBudget,
+  ): Promise<string> {
+    let cursor = session.lastSeq
+    const parts: string[] = []
+    const timeout = 'Download encoding timed out'
+    budget.remaining(timeout)
+    session.write(command + '\n')
+    let tail = ''
+    for (;;) {
+      const state = await session.waitForStable(budget.remaining(timeout), { signal: budget.signal })
+      budget.remaining(timeout)
+      if (state.timedOut) throw new TransferError(timeout, 504)
+      // A quiet interval (IDLE) can fall between two chunks. Read only
+      // previously unseen pages and keep enough tail for a split end marker.
+      do {
+        budget.remaining(timeout)
+        const page = this.historySource.history(session.id, cursor, 2048)
+        if (page.cursor <= cursor) break
+        cursor = page.cursor
+        parts.push(page.text)
+        tail += page.text
+        if (hasMarkerLine(tail, end)) return extractMarkedPayload(parts.join(''), begin, end)
+        tail = tail.slice(-end.length - 3)
+      } while (cursor < session.lastSeq)
+      if (state.state === 'DISCONNECTED' || state.state === 'WAITING_INPUT') {
+        throw new TransferError('Transfer marker frame was not found (the remote command may have failed or output was truncated)', 502)
+      }
+    }
+  }
+
   async download(
     session: BaseSession,
     remotePath: string,
@@ -474,8 +568,8 @@ export class FileTransfer {
     return this.opLock.withLock(session.id, async () => {
       session.beginInternal()
       try {
-        const startAt = Date.now()
-        const codec = await this.probeCodec(session, timeoutMs, signal)
+        const budget = new OperationBudget('Download', timeoutMs, signal)
+        const codec = await this.probeCodec(session, budget.remaining(), signal)
         this.assertReady(session)
 
         const token = crypto.randomUUID().replace(/-/g, '')
@@ -486,7 +580,7 @@ export class FileTransfer {
         const stat = await this.execCapture(
           session,
           `if [ ! -f ${quoted} ]; then echo SP_STAT:missing; elif [ ! -r ${quoted} ]; then echo SP_STAT:unreadable; else echo SP_STAT:ok:$(wc -c < ${quoted} | tr -d ' '); fi`,
-          Math.min(timeoutMs, 30_000),
+          Math.min(budget.remaining(), 30_000),
           signal,
         )
         if (stat.timedOut) throw new TransferError(signal?.aborted ? 'Download canceled' : 'Timed out checking the remote file', signal?.aborted ? 499 : 504)
@@ -507,16 +601,12 @@ export class FileTransfer {
         }
 
         this.assertReady(session)
-        const remaining = Math.max(timeoutMs - (Date.now() - startAt), 5_000)
-        const enc = await this.execCapture(
+        const payload = await this.readDownload(
           session,
-          `printf '%s\\n' '${begin}'; ${codec.encodeCmd(quoted, pathClean)}; printf '\\n%s\\n' '${end}'`,
-          remaining,
-          signal,
+          `printf '\\n%s\\n' '${begin}'; ${codec.encodeCmd(quoted, pathClean)} && printf '\\n%s\\n' '${end}'`,
+          begin, end, budget,
         )
-        if (enc.timedOut) throw new TransferError(signal?.aborted ? 'Download canceled' : 'Download encoding timed out', signal?.aborted ? 499 : 504)
-
-        const payload = extractMarkedPayload(enc.output, begin, end)
+        budget.remaining()
         let data: Buffer
         try {
           data = codec.decodeLocal(payload)
@@ -539,19 +629,24 @@ export class FileTransfer {
           size: data.length,
           sha256: sha256Hex(data),
           codec: codec.name,
-          durationMs: Date.now() - startAt,
+          durationMs: Date.now() - budget.start,
         }
+      } catch (error) {
+        if (error instanceof TransferError && [499, 504].includes(error.statusCode) && !session.isClosed()) {
+          try { session.write('\u0003') } catch { /* session closed */ }
+        }
+        throw error
       } finally {
-        await this.finishInternalTransfer(session, { signal }).catch(() => {})
+        await this.finishInternalTransfer(session).catch(() => {})
       }
-    })
+    }, undefined, 'transfer', signal)
   }
 
   async upload(
     session: BaseSession,
     remotePath: string,
     data: Buffer,
-    opts: { timeoutMs?: number; expectedSha256?: string; signal?: AbortSignal } = {},
+    opts: { timeoutMs?: number; expectedSha256?: string; signal?: AbortSignal; onCommit?: (ms: number) => void } = {},
   ): Promise<TransferMeta> {
     const pathClean = validateRemotePath(remotePath)
     const timeoutMs = opts.timeoutMs ?? config.transferTimeoutMs
@@ -570,20 +665,25 @@ export class FileTransfer {
     }
 
     return this.opLock.withLock(session.id, async () => {
+      const previousSize = session.terminalSize
+      const budget = new OperationBudget('Upload', timeoutMs, signal)
+      let committed = false
+      budget.remaining()
       session.beginInternal()
       try {
-        const startAt = Date.now()
         // Widen before any long probe/transfer command — Bun LocalPty cannot ioctl-resize,
         // and jump-host shells often stay at 80 columns.
-        await this.widenPty(session, timeoutMs, signal)
+        await this.widenPty(session, budget.remaining(), signal)
+        budget.remaining()
         this.assertReady(session)
 
-        const codec = await this.probeCodec(session, timeoutMs, signal)
+        const codec = await this.probeCodec(session, budget.remaining(), signal)
         this.assertReady(session)
 
-        const token = crypto.randomUUID().replace(/-/g, '').slice(0, 8)
-        const quotedDest = shellQuote(pathClean)
-        const tmpName = `/tmp/x${token}`
+        const token = crypto.randomBytes(10).toString('hex')
+        const dest = pathClean.startsWith('/') ? pathClean : './' + pathClean
+        const quotedDest = shellQuote(dest)
+        const tmpName = dest.slice(0, dest.lastIndexOf('/') + 1) + '.shellink-upload-' + token
         const quotedTmp = shellQuote(tmpName)
         const b64Name = `/tmp/b${token}`
         const quotedB64 = shellQuote(b64Name)
@@ -592,40 +692,30 @@ export class FileTransfer {
         // Local echo doubles round-trip volume and lets the PTY's echo of `echo <marker>`
         // race the real marker output; turning it off is best-effort (some shells lack a
         // real tty) and echo-proof markers below remain correct either way.
-        await this.execCapture(session, 'stty -echo 2>/dev/null || true', Math.min(timeoutMs, 10_000), signal).catch(() => {})
-
         try {
-          // Stage the base64 payload and verify its staged size before decoding, retrying
-          // once with a smaller chunk on corruption instead of silently decoding garbage.
-          await this.stageEncodedPayload(session, quotedB64, encoded, token, timeoutMs, startAt, signal)
-
-          // Drain the printf queue before finalize. waitForStable would resolve on
-          // intermediate prompts between printfs while finalize is still buffered.
-          const drain = `SP_DRAIN_${token}`
-          let startSeq = session.lastSeq
-          session.write(`${echoProofEcho(drain)}\n`)
-          const remaining = Math.max(timeoutMs - (Date.now() - startAt), 10_000)
-          const drainWait = await this.waitForOutputMarker(session, startSeq, drain, remaining, signal)
-          if (drainWait.timedOut) {
-            throw new TransferError(signal?.aborted ? 'Upload canceled' : 'Upload decoding timed out', signal?.aborted ? 499 : 504)
-          }
-
+          const echo = await this.execCapture(session, 'stty -echo 2>/dev/null || true', Math.min(budget.remaining(), 10_000), signal)
+          if (echo.timedOut) throw new TransferError('Upload timed out', 504)
+          await this.stageEncodedPayload(session, quotedB64, encoded, token, budget)
           const decode = codec.decodeFileCmd(quotedB64, quotedTmp, b64Name, tmpName)
-          const finalizeCmd = [
-            `${decode}`,
-            `rm -f ${quotedB64}`,
-            `mv -f ${quotedTmp} ${quotedDest} 2>/dev/null || { cp ${quotedTmp} ${quotedDest} && rm -f ${quotedTmp}; }`,
-            // Leading \n: local echo is still off here, so a bare `echo` can land
-            // glued to a no-newline `$ ` prompt and silently fail the line-anchored match.
-            `printf '\\nSP_UP:%s\\n' "$(wc -c < ${quotedDest} | tr -d ' ')"`,
-          ].join('; ')
-          startSeq = session.lastSeq
+          const checked = `SP_CHECKED_${token}`
+          const prepare = prepareUpload(dest, tmpName, b64Name, decode, data.length, digest)
+          const checkSince = session.lastSeq
+          budget.remaining()
+          session.write(`${prepare} && ${echoProofEcho(checked)} || printf '\\nSP_VERIFY_FAILED\\n'\n`)
+          const verified = await this.waitForOutputMarker(
+            session, checkSince, new RegExp(`${checked}|SP_VERIFY_FAILED`), budget.remaining(), signal,
+          )
+          if (verified.timedOut) throw new TransferError(signal?.aborted ? 'Upload canceled' : 'Upload verification timed out', signal?.aborted ? 499 : 504)
+          if (!hasMarkerLine(verified.text, checked)) throw new TransferError('Unable to decode or verify the staged file (requires SHA-256 support)', 502)
+          const finalizeCmd = `[ ! -d ${quotedDest} ] && mv -f ${quotedTmp} ${quotedDest} && printf '\\nSP_UP:${data.length}\\n' || printf '\\nSP_UP:failed\\n'`
+          const startSeq = session.lastSeq
+          budget.remaining()
           session.write(`${finalizeCmd}\n`)
-          const verifyTimeoutMs = Math.max(timeoutMs - (Date.now() - startAt), 10_000)
+          const verifyTimeoutMs = budget.observeCommit(opts.onCommit)
           const { text: verifyOutput, timedOut } = await this.waitForOutputMarker(
             session,
             startSeq,
-            /SP_UP:\d+/,
+            /SP_UP:(?:\d+|failed)/,
             verifyTimeoutMs,
             signal,
           )
@@ -633,10 +723,7 @@ export class FileTransfer {
             throw new TransferError(signal?.aborted ? 'Upload canceled' : 'Upload decoding timed out', signal?.aborted ? 499 : 504)
           }
 
-          // Marker can appear while still OUTPUTTING; wait for the prompt so the
-          // next transfer/exec does not see a transient non-WAITING_INPUT 409.
-          await this.settleWaitingInput(session, 5_000, signal)
-
+          if (hasMarkerLine(verifyOutput, 'SP_UP:failed')) throw new TransferError('Could not atomically replace the remote file', 502)
           const vm = lastLineMarker(verifyOutput, /SP_UP:(\d+)/)
           if (!vm) throw new TransferError('Unable to verify the remote file size after upload', 502)
           const remoteSize = Number(vm[1])
@@ -647,27 +734,34 @@ export class FileTransfer {
             )
           }
 
+          committed = true
           return {
             remotePath: pathClean,
             size: data.length,
             sha256: digest,
             codec: codec.name,
-            durationMs: Date.now() - startAt,
+            durationMs: Date.now() - budget.start,
           }
         } catch (err) {
-          await this.recoverPrompt(session, { tempPaths: [quotedB64, quotedTmp] })
+          this.recoverPrompt(session, [quotedB64, quotedTmp])
           throw err
         }
       } finally {
-        // Drop junk buffered while echo was off, then restore echo *outside*
-        // the internal region so the resulting prompt is visible in Web/history.
-        await this.finishInternalTransfer(session, { restoreEcho: true, signal }).catch(() => {})
+        if (!session.isClosed()) session.restoreSize(previousSize)
+        if (committed) await restoreTransferPrompt(session, this.historySource, budget)
+        else await this.finishInternalTransfer(session, { restoreEcho: true, budget }).catch(() => {})
       }
-    })
+    }, undefined, 'transfer', signal)
   }
 
   clearSession(sessionId: string): void {
     this.codecCache.delete(sessionId)
+  }
+
+  downloadDisposition(remotePath: string): string {
+    const name = path.posix.basename(remotePath).replace(/[\x00-\x1f\x7f\\]/g, '_') || 'download'
+    const encoded = encodeURIComponent(name).replace(/['()*]/g, c => '%' + c.charCodeAt(0).toString(16).toUpperCase())
+    return `attachment; filename="${this.basenameForDisposition(name)}"; filename*=UTF-8''${encoded}`
   }
 
   basenameForDisposition(remotePath: string): string {

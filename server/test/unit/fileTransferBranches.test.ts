@@ -138,7 +138,7 @@ describe('FileTransfer.upload error and chunking branches', () => {
       // finalize: stay silent → marker wait times out
     }
     try {
-      await expect(ft.upload(s, '/tmp/x', Buffer.from('hi'), { timeoutMs: 400 })).rejects.toMatchObject({
+      await expect(ft.upload(s, '/tmp/x', Buffer.from('hi'), { timeoutMs: 1200 })).rejects.toMatchObject({
         message: 'Upload decoding timed out',
         statusCode: 504,
       })
@@ -184,7 +184,7 @@ describe('FileTransfer.upload error and chunking branches', () => {
       }
     }
     try {
-      await expect(ft.upload(s, '/tmp/x', Buffer.from('hi'), { timeoutMs: 400 })).rejects.toMatchObject({
+      await expect(ft.upload(s, '/tmp/x', Buffer.from('hi'), { timeoutMs: 1200 })).rejects.toMatchObject({
         message: 'Upload decoding timed out',
         statusCode: 504,
       })

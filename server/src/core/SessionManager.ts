@@ -1,7 +1,7 @@
 import crypto from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
-import { and, asc, desc, eq, gt, lt, ne } from 'drizzle-orm'
+import { and, asc, desc, eq, gt, lt, lte, ne } from 'drizzle-orm'
 import { db, schema } from '../db/index.js'
 import { decryptSecret } from '../db/crypto.js'
 import { config } from '../config.js'
@@ -11,7 +11,7 @@ import { LocalPtySession } from './LocalPtySession.js'
 import { FileTransfer, type DownloadResult, type TransferMeta } from './FileTransfer.js'
 import { RemoteEdit, type RemoteEditResult, type TextEdit } from './RemoteEdit.js'
 import { SessionOpLock } from './SessionOpLock.js'
-import { ExecJobRegistry, type JobSnapshot, type JobStatus } from './ExecJobRegistry.js'
+import { ExecJobRegistry, isTerminalJob, type JobSnapshot, type JobStatus } from './ExecJobRegistry.js'
 import { TransferError } from './TransferError.js'
 import { resolveSshPrivateKey } from './sshIdentity.js'
 import { stripAnsi } from './ansi.js'
@@ -31,6 +31,7 @@ export interface ExecResult {
   output: string
   startSeq: number
   cursor: number
+  hasMore: boolean
   durationMs: number
   timedOut: boolean
 }
@@ -46,6 +47,7 @@ export interface ExecStatusResult {
   job: JobSnapshot
   output: string
   cursor: number
+  hasMore: boolean
   done: boolean
 }
 
@@ -91,7 +93,7 @@ function generateSessionId(): string {
 class SessionManager {
   private sessions = new Map<string, BaseSession>()
   private readonly opLock = new SessionOpLock()
-  readonly jobs = new ExecJobRegistry()
+  readonly jobs = new ExecJobRegistry(id => this.sessions.get(id)?.lastSeq)
   readonly fileTransfer = new FileTransfer(this, this.opLock)
   readonly remoteEdit = new RemoteEdit(this, this.opLock)
 
@@ -147,9 +149,27 @@ class SessionManager {
       this.remoteEdit.clearSession(e.sessionId)
       for (const job of this.jobs.listForSession(e.sessionId)) this.transferAborts.get(job.id)?.abort()
       for (const job of this.jobs.listForSession(e.sessionId)) this.transferAborts.delete(job.id)
-      this.jobs.clearSession(e.sessionId)
+      this.jobs.disconnectSession(e.sessionId)
       this.opLock.clear(e.sessionId)
       this.sessions.delete(e.sessionId)
+    })
+  }
+
+  /** Both SSH and PTY close asynchronously. Keep the database open until
+   * their final state and history events have been processed. */
+  async shutdown(): Promise<void> {
+    const live = [...this.sessions.values()].filter(session => !session.isClosed())
+    if (!live.length) return
+    const pending = new Set(live.map(session => session.id))
+    await new Promise<void>(resolve => {
+      const onClosed = ({ sessionId }: { sessionId: string }) => {
+        pending.delete(sessionId)
+        if (pending.size) return
+        bus.off('session.closed', onClosed)
+        resolve()
+      }
+      bus.on('session.closed', onClosed)
+      for (const session of live) session.close('Shellink daemon shut down')
     })
   }
 
@@ -166,7 +186,14 @@ class SessionManager {
     const batch = this.pendingHistory
     this.pendingHistory = []
     try {
-      db.insert(schema.historyChunks).values(batch).run()
+      // Keep the whole flush atomic so a retry cannot duplicate an earlier
+      // page when a later INSERT fails. Large bursts exceed SQLite's bind limit.
+      if (batch.length <= 500) db.insert(schema.historyChunks).values(batch).run()
+      else db.transaction((tx: typeof db) => {
+        for (let i = 0; i < batch.length; i += 500) {
+          tx.insert(schema.historyChunks).values(batch.slice(i, i + 500)).run()
+        }
+      })
     } catch (error) {
       this.pendingHistory = [...batch, ...this.pendingHistory]
       console.error('[Shellink] Failed to flush session history; retaining the batch for retry', error)
@@ -274,6 +301,10 @@ class SessionManager {
     return this.sessions.get(id)
   }
 
+  releaseSizes(connection: object): void {
+    for (const session of this.sessions.values()) session.releaseSize(connection)
+  }
+
   /** 活跃会话 + 库中历史会话合并列表 */
   list(): Array<Record<string, unknown>> {
     const rows = db
@@ -290,8 +321,9 @@ class SessionManager {
         target: row.target,
         state: live?.state ?? row.state,
         mode: live?.mode ?? row.mode,
-        cols: row.cols,
-        rows: row.rows,
+        configuredCols: row.cols,
+        configuredRows: row.rows,
+        ...(live?.terminalSize ?? { cols: row.cols, rows: row.rows }),
         createdAt: row.createdAt,
         closedAt: row.closedAt,
         closeReason: row.closeReason,
@@ -314,7 +346,7 @@ class SessionManager {
     sessionId: string,
     since = 0,
     limit = 2000,
-    opts: { includeInternal?: boolean } = {},
+    opts: { includeInternal?: boolean; until?: number } = {},
   ): { cursor: number; text: string } {
     this.flushHistory()
     const includeInternal = opts.includeInternal !== false
@@ -325,6 +357,7 @@ class SessionManager {
         and(
           eq(schema.historyChunks.sessionId, sessionId),
           gt(schema.historyChunks.seq, since),
+          opts.until == null ? undefined : lte(schema.historyChunks.seq, opts.until),
         ),
       )
       .orderBy(asc(schema.historyChunks.seq))
@@ -336,6 +369,43 @@ class SessionManager {
       : renderHistoryWithoutInternal(outputs)
     const cursor = chunks.length > 0 ? chunks[chunks.length - 1]!.seq : since
     return { cursor, text: stripAnsi(raw) }
+  }
+
+  /** A fixed upper bound prevents live output from shifting pages during review. */
+  historyPage(sessionId: string, limit: number, before?: number, snapshot?: number) {
+    this.flushHistory()
+    const table = schema.historyChunks
+    const rows: Pick<HistoryChunkRow, 'seq' | 'dataRaw' | 'internal'>[] = []
+    let bytes = 0
+    let upper = before
+    let more = false
+    // Keep whole PTY chunks. Always accept one so even an oversized chunk advances the cursor.
+    scan: while (true) {
+      const batchSize = Math.min(32, limit + 1 - rows.length)
+      const batch = db.select({ seq: table.seq, dataRaw: table.dataRaw, internal: table.internal })
+        .from(table)
+        .where(and(
+          eq(table.sessionId, sessionId),
+          eq(table.direction, 'output'),
+          upper == null ? undefined : lt(table.seq, upper),
+          snapshot == null ? undefined : lte(table.seq, snapshot),
+        ))
+        .orderBy(desc(table.seq)).limit(batchSize).all()
+      for (const row of batch) {
+        const size = Buffer.byteLength(row.dataRaw)
+        if (rows.length === limit || (rows.length && bytes + size > 256 * 1024)) {
+          more = true
+          break scan
+        }
+        rows.push(row)
+        bytes += size
+        upper = row.seq
+      }
+      if (batch.length < batchSize) break
+    }
+    const end = snapshot ?? rows[0]?.seq ?? 0
+    const first = rows.at(-1)?.seq ?? 0
+    return { snapshot: end, before: more ? first : null, text: stripAnsi(renderHistoryWithoutInternal(rows.reverse())) }
   }
 
   /** 读取原始 ANSI 历史（Web 端重放用），限制总量 */
@@ -436,8 +506,7 @@ class SessionManager {
       throw new TransferError(settled.error, 409)
     }
     const state = settled?.state ?? session.state
-    const { text } = this.history(session.id, job.startSeq, 10_000)
-    const cursor = session.lastSeq
+    const { text, cursor, hasMore } = this.jobPage(settled ?? job, job.startSeq)
     return {
       jobId: job.id,
       status,
@@ -445,6 +514,7 @@ class SessionManager {
       output: text,
       startSeq: job.startSeq,
       cursor,
+      hasMore,
       durationMs: Date.now() - startAt,
       timedOut: status === 'TIMED_OUT',
     }
@@ -456,15 +526,25 @@ class SessionManager {
     return { jobId: job.id, status: job.status, startSeq: job.startSeq, state: session.state }
   }
 
+  private jobPage(job: JobSnapshot, since: number) {
+    const end = job.endSeq ?? this.sessions.get(job.sessionId)?.lastSeq ?? job.startSeq
+    const from = Math.min(end, Math.max(job.startSeq, since))
+    if (job.kind !== 'exec') return { text: '', cursor: end, hasMore: false }
+    const page = this.history(job.sessionId, from, 10_000, { until: end, includeInternal: false })
+    // A history retention policy may already have removed older chunks.
+    const hasMore = page.cursor > from && page.cursor < end
+    return { ...page, hasMore }
+  }
+
   /** 查询 exec 作业状态；长轮询最多等待 waitMs 直到作业进入终态。返回自 since 之后的增量输出。 */
   async execStatus(jobId: string, since: number, waitMs = 0): Promise<ExecStatusResult> {
     const job = this.jobs.get(jobId)
     if (!job) throw new TransferError('Job not found', 404)
     const final = await this.jobs.waitUntilTerminal(jobId, waitMs)
     const current = final ?? this.jobs.get(jobId) ?? job
-    const { text, cursor } = this.history(current.sessionId, since, 10_000)
-    const done = current.status === 'DONE' || current.status === 'CANCELED' || current.status === 'DISCONNECTED' || current.status === 'FAILED'
-    return { job: current, output: text, cursor, done }
+    const { text, cursor, hasMore } = this.jobPage(current, since)
+    const done = isTerminalJob(current.status)
+    return { job: current, output: text, cursor, hasMore, done }
   }
 
   /**
@@ -475,12 +555,11 @@ class SessionManager {
   async execCancel(jobId: string): Promise<JobSnapshot> {
     const job = this.jobs.get(jobId)
     if (!job) throw new TransferError('Job not found', 404)
-    if (job.status === 'DONE' || job.status === 'CANCELED' || job.status === 'DISCONNECTED') {
-      return job
-    }
-    this.transferAborts.get(jobId)?.abort()
+    if (isTerminalJob(job.status)) return job
+    const controller = this.transferAborts.get(jobId)
+    controller?.abort()
     const session = this.sessions.get(job.sessionId)
-    if (session && !session.isClosed()) {
+    if (session && !session.isClosed() && this.opLock.ownedBy(session.id, controller?.signal ?? jobId)) {
       try { session.write('\u0003') } catch { /* session may be closing */ }
     }
     this.jobs.settle(jobId, 'CANCELED')
@@ -537,6 +616,7 @@ class SessionManager {
       },
       this.lockBusyMessage(session.id),
       'exec',
+      job.id,
     )
   }
 
@@ -556,13 +636,49 @@ class SessionManager {
     return this.fileTransfer.download(session, remotePath, timeoutMs)
   }
 
+  /** Only a rename already in flight can outlive the synchronous caller.
+   * Keep its session lock and surface a pollable job while awaiting the ACK. */
+  private async trackCommit<T>(
+    session: BaseSession, kind: 'edit' | 'upload', remotePath: string, timeoutMs: number,
+    run: (signal: AbortSignal, submitted: (ms: number) => void) => Promise<T>,
+  ): Promise<T> {
+    const startSeq = session.lastSeq
+    const controller = new AbortController()
+    let job: JobSnapshot | undefined
+    let timer: ReturnType<typeof setTimeout> | undefined
+    return new Promise<T>((resolve, reject) => {
+      const submitted = (ms: number) => {
+        timer = setTimeout(() => {
+          job = this.jobs.create(session.id, kind, { remotePath, startSeq, timeoutMs })
+          this.transferAborts.set(job.id, controller)
+          this.jobs.settle(job.id, 'TIMED_OUT', { state: session.state })
+          reject(new TransferError(
+            `Remote ${kind} submitted. Result pending, poll 'session exec-status ${job.id}' before retrying`,
+            504, { jobId: job.id, status: 'TIMED_OUT' },
+          ))
+        }, ms)
+      }
+      run(controller.signal, submitted).then(result => {
+        if (job) this.jobs.settle(job.id, 'DONE', { state: session.state, result })
+        resolve(result)
+      }, error => {
+        if (job) this.jobs.settle(job.id, 'FAILED', { state: session.state, error: String(error) })
+        reject(error)
+      }).finally(() => {
+        clearTimeout(timer)
+        if (job) this.transferAborts.delete(job.id)
+      })
+    })
+  }
+
   async upload(
     session: BaseSession,
     remotePath: string,
     data: Buffer,
     opts: { timeoutMs?: number; expectedSha256?: string } = {},
   ): Promise<TransferMeta> {
-    return this.fileTransfer.upload(session, remotePath, data, opts)
+    return this.trackCommit(session, 'upload', remotePath, opts.timeoutMs ?? config.transferTimeoutMs,
+      (signal, onCommit) => this.fileTransfer.upload(session, remotePath, data, { ...opts, signal, onCommit }))
   }
 
   async edit(
@@ -571,7 +687,8 @@ class SessionManager {
     edits: TextEdit[],
     timeoutMs = config.editTimeoutMs,
   ): Promise<RemoteEditResult> {
-    return this.remoteEdit.edit(session, remotePath, edits, timeoutMs)
+    return this.trackCommit(session, 'edit', remotePath, timeoutMs,
+      (signal, onCommit) => this.remoteEdit.edit(session, remotePath, edits, timeoutMs, signal, onCommit))
   }
 
   /** 启动一个 detach 上传作业并立即返回。 */
@@ -644,6 +761,7 @@ class SessionManager {
   ): Promise<void> {
     try {
       const result = await this.fileTransfer.download(session, remotePath, timeoutMs, signal)
+      if (signal?.aborted) throw new TransferError('Download canceled', 499)
       this.writeDownloadAtomically(outputLocalPath, Buffer.from(result.data))
       const meta: Record<string, unknown> = { ...result, data: undefined, output: outputLocalPath }
       this.jobs.settle(job.id, 'DONE', { state: session.state, result: meta })

@@ -6,46 +6,18 @@ import type { FastifyInstance } from 'fastify'
 import { buildApp } from '../../src/app.js'
 import { setupWsGateway } from '../../src/ws/gateway.js'
 import { TestClient, waitForState } from '../helpers/client.js'
+import { hasDocker, composeUp, composeDown } from '../helpers/dockerCompose.js'
 import { resetDb } from '../helpers/resetDb.js'
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
 const serverRoot = path.resolve(__dirname, '../..')
-
-function dockerAvailable(): boolean {
-  try {
-    execSync('docker info', { stdio: 'ignore' })
-    return true
-  } catch {
-    return false
-  }
-}
-
-function composeUp(): void {
-  execSync('docker compose -f test/docker/docker-compose.yml up -d --build --wait', {
-    cwd: serverRoot,
-    stdio: 'inherit',
-  })
-}
-
-function composeDown(): void {
-  try {
-    execSync('docker compose -f test/docker/docker-compose.yml down -v', {
-      cwd: serverRoot,
-      stdio: 'ignore',
-    })
-  } catch {
-    // ignore
-  }
-}
-
-const hasDocker = dockerAvailable()
 
 describe.skipIf(!hasDocker)('e2e failure modes', () => {
   let app: FastifyInstance
   let client: TestClient
 
   beforeAll(async () => {
-    composeUp()
+    await composeUp()
     resetDb()
     app = await buildApp({ logger: false, skipMarkStale: true })
     await app.listen({ port: 0, host: '127.0.0.1' })
@@ -58,7 +30,7 @@ describe.skipIf(!hasDocker)('e2e failure modes', () => {
   afterAll(async () => {
     resetDb()
     await app.close()
-    composeDown()
+    await composeDown()
   })
 
   it('connection refused to closed port', async () => {

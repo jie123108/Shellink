@@ -1,3 +1,4 @@
+import { sessionManager } from '../core/SessionManager.js'
 import crypto from 'node:crypto'
 import fs from 'node:fs'
 import net from 'node:net'
@@ -247,6 +248,7 @@ export class ShellinkSocketServer {
     socket.on('error', () => {})
     socket.on('close', () => {
       this.connections.delete(socket)
+      sessionManager.releaseSizes(sink)
       for (const subscription of subscriptions.values()) subscription.cleanup()
       subscriptions.clear()
     })

@@ -55,10 +55,7 @@ export class Runtime {
     if (!this.releaseLock) return
     await this.socket.close()
     if (this.http) await this.http.close()
-    for (const item of sessionManager.list()) {
-      if (!item.active || typeof item.id !== 'string') continue
-      sessionManager.get(item.id)?.close('Shellink daemon shut down')
-    }
+    await sessionManager.shutdown()
     sessionManager.flushHistory()
     closeDatabase()
     try { fs.unlinkSync(config.pidPath) } catch (error) {

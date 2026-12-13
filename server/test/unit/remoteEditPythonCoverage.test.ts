@@ -134,7 +134,7 @@ describe('RemoteEdit python path coverage', () => {
     ])
 
     try {
-      await expect(re.edit(s, '/tmp/x.txt', [{ oldText: 'a', newText: 'b' }], 400)).rejects.toMatchObject({
+      await expect(re.edit(s, '/tmp/x.txt', [{ oldText: 'a', newText: 'b' }], 1200)).rejects.toMatchObject({
         message: 'Timed out writing the remote temporary file',
       })
     } finally {

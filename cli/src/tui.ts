@@ -6,6 +6,7 @@ import {
   Loader,
   matchesKey,
   ProcessTerminal,
+  sliceByColumn,
   TUI,
   truncateToWidth,
   visibleWidth,
@@ -183,13 +184,26 @@ function printableInput(data: string): string {
   return data
 }
 
+function abbreviate(value: string, width: number): string {
+  const size = visibleWidth(value)
+  if (size <= width) return value
+  if (width < 6) return truncateToWidth(value, width, '')
+  const tail = Math.floor((width - 1) / 2)
+  return sliceByColumn(value, 0, width - tail - 1, true) + '…' + sliceByColumn(value, size - tail, tail, true)
+}
+
 export class Dashboard implements Component {
+  private compact = false
   private view: 'sessions' | 'profiles' = 'sessions'
   private allItems: Array<Record<string, any>> = []
   private items: Array<Record<string, any>> = []
+  private activeTotal = 0
+  private activeMatches = 0
+  private table: { rows: string[][]; widths: number[] } | undefined
   private selected = 0
   private viewportStart = 0
   private loading = false
+  private refreshVersion = 0
   private message = ''
   private messageKind: MessageKind = 'info'
   private searchMode = false
@@ -200,7 +214,9 @@ export class Dashboard implements Component {
   private loader: Loader | null = null
   private loaderOverlay: OverlayHandle | null = null
   onOpenSession?: (id: string) => void
-  onOpenProfile?: (id: string) => void
+  private creating = false
+  private viewVersion = 0
+  onOpenProfile?: (id: string) => Promise<string> | void
   onQuit?: () => void
 
   constructor(
@@ -213,25 +229,33 @@ export class Dashboard implements Component {
   invalidate(): void {}
 
   async refresh(): Promise<void> {
+    const version = ++this.refreshVersion
     this.loading = true
     this.message = ''
     this.startLoader()
     this.rerender()
     try {
-      this.allItems = await this.client.request(this.view === 'sessions' ? 'sessions.list' : 'profiles.list')
-      this.applySearch(this.searchQuery, false)
-      this.selected = Math.min(this.selected, Math.max(0, this.items.length - 1))
+      const items = await this.client.request<Array<Record<string, any>>>(this.view === 'sessions' ? 'sessions.list' : 'profiles.list')
+      if (version !== this.refreshVersion) return
+      const id = this.items[this.selected]?.id
+      this.allItems = items ?? []
+      this.activeTotal = this.view === 'sessions' ? this.allItems.filter(item => item.active === true).length : 0
+      this.applySearch(this.searchMode ? this.searchDraft : this.searchQuery, false)
+      const same = id == null ? -1 : this.items.findIndex(item => item.id === id)
+      this.selected = same >= 0 ? same : Math.min(this.selected, Math.max(0, this.items.length - 1))
       this.keepSelectionVisible()
     } catch (error) {
-      this.allItems = []
-      this.items = []
+      if (version !== this.refreshVersion) return
+      this.resetItems()
       this.selected = 0
       this.viewportStart = 0
       this.setMessage(error instanceof Error ? error.message : String(error), 'error')
     } finally {
-      this.loading = false
-      this.stopLoader()
-      this.rerender()
+      if (version === this.refreshVersion) {
+        this.loading = false
+        this.stopLoader()
+        this.rerender()
+      }
     }
   }
 
@@ -246,6 +270,8 @@ export class Dashboard implements Component {
   }
 
   render(width: number): string[] {
+    this.compact = width < 78
+    this.keepSelectionVisible()
     const header = this.renderHeader(width)
     const footer = this.renderFooter(width)
     const body: string[] = []
@@ -323,8 +349,8 @@ export class Dashboard implements Component {
 
     const titleRight = this.view === 'sessions' && this.allItems.length > 0
       ? t(this.locale, 'summary', {
-        active: this.allItems.filter((item) => item.active === true).length,
-        closed: this.allItems.filter((item) => item.active !== true).length,
+        active: this.activeTotal,
+        closed: this.allItems.length - this.activeTotal,
       })
       : ''
 
@@ -343,11 +369,23 @@ export class Dashboard implements Component {
   private renderFooter(width: number): string[] {
     const action = this.view === 'sessions' ? t(this.locale, 'openTerminal') : t(this.locale, 'createAndOpen')
     const controls = t(this.locale, 'controls', { action })
-    // Prefer short controls when the full line would overflow badly.
-    const text = visibleWidth(controls) > Math.max(0, width - 4)
-      ? t(this.locale, 'controlsShort', { action })
-      : controls
+    const short = t(this.locale, 'controlsShort', { action })
+    const compact = t(this.locale, this.view === 'sessions' ? 'compactOpen' : 'compactCreate')
+    const text = [controls, short, compact].find(s => visibleWidth(s) <= width - 4) ?? 'Enter  /  ?  q'
     return borderedPanel(width, [dim(text)])
+  }
+
+  // Rows and natural widths depend on the filtered data. Only the fit to the
+  // current terminal width changes on resize. Compact sessions skip this pass.
+  private formattedTable() {
+    if (!this.table) {
+      const sessions = this.view === 'sessions'
+      const rows = this.items.map(item => sessions
+        ? this.sessionCells(item)
+        : [String(item.name ?? ''), item.connectType === 'command' ? 'COMMAND' : 'SSH'])
+      this.table = { rows, widths: columnWidths(rows, sessions ? [8, 8, 4, 8, 8, 11] : [12, 7]) }
+    }
+    return this.table
   }
 
   private renderList(width: number): string[] {
@@ -355,19 +393,19 @@ export class Dashboard implements Component {
     const end = Math.min(this.items.length, this.viewportStart + this.visibleCount())
 
     if (this.view === 'sessions') {
-      const rows = this.items.map((item) => this.sessionCells(item))
-      const widths = columnWidths(rows, [8, 8, 4, 8, 8, 11])
-      // Cap total so rows fit; shrink target column first.
-      const markerWidth = 4 // `❯ ● `
-      const gaps = (widths.length - 1) * 2
-      let total = markerWidth + widths.reduce((sum, value) => sum + value, 0) + gaps
-      if (total > width) {
-        const overflow = total - width
-        widths[4] = Math.max(6, (widths[4] ?? 8) - overflow)
+      const table = this.compact ? undefined : this.formattedTable()
+      const widths = table?.widths.slice() ?? []
+      if (table) {
+        // Allow four columns for the marker and two between cells.
+        const total = 4 + widths.reduce((sum, value) => sum + value, 0) + (widths.length - 1) * 2
+        const overflow = Math.max(0, total - width)
+        const spareTarget = Math.max(0, widths[4]! - 6)
+        widths[4]! -= Math.min(overflow, spareTarget)
+        widths[3] = Math.max(8, widths[3]! - Math.max(0, overflow - spareTarget))
       }
 
       let previousSessionGroup: boolean | undefined
-      const activeCount = this.items.filter((item) => item.active === true).length
+      const activeCount = this.activeMatches
       const closedCount = this.items.length - activeCount
 
       for (let index = this.viewportStart; index < end; index++) {
@@ -379,30 +417,48 @@ export class Dashboard implements Component {
           lines.push(sectionRule(width, `${title} (${count})`))
           previousSessionGroup = isActive
         }
-        const cells = this.sessionCells(item)
         const marker = isActive ? '●' : '○'
         const prefix = index === this.selected ? `❯ ${marker} ` : `  ${marker} `
         const tone = sessionStateTone(typeof item.state === 'string' ? item.state : undefined, isActive)
-        const rowText = truncateToWidth(prefix + formatColumns(cells, widths), width)
+        const rowText = table
+          ? truncateToWidth(prefix + formatColumns(table.rows[index]!, widths), width)
+          : prefix + this.compactSession(item, width - visibleWidth(prefix))
         const styled = styleByTone(rowText, tone)
         lines.push(index === this.selected ? selected(padEndVisible(rowText, width)) : styled)
+        if (this.compact && index === this.selected) {
+          const detail = [item.mode, item.target].filter(Boolean).join(' · ')
+          lines.push(dim('    ' + abbreviate(detail, Math.max(0, width - 4))))
+        }
       }
       return lines
     }
 
-    // Profiles view
-    const rows = this.items.map((item) => [
-      String(item.name ?? ''),
-      item.connectType === 'command' ? 'COMMAND' : 'SSH',
-    ])
-    const widths = columnWidths(rows, [12, 7])
+    const { rows, widths: natural } = this.formattedTable()
+    const widths = natural.slice()
+    widths[0] = Math.min(widths[0]!, Math.max(0, width - 11))
     for (let index = this.viewportStart; index < end; index++) {
       const item = this.items[index]!
       const prefix = index === this.selected ? '❯ ' : '  '
-      const rowText = truncateToWidth(prefix + formatColumns(rows[index]!, widths), width)
+      const rowText = truncateToWidth(prefix + formatColumns([abbreviate(String(item.name ?? ''), widths[0]!), rows[index]![1]!], widths), width)
       lines.push(index === this.selected ? selected(padEndVisible(rowText, width)) : rowText)
     }
     return lines
+  }
+
+  private compactSession(item: Record<string, any>, available: number): string {
+    const idWidth = available < 26 ? 5 : 8
+    const stateWidth = available < 26 ? 4 : 7
+    const nameWidth = Math.max(0, available - idWidth - stateWidth - 2)
+    const state = item.active !== true ? ''
+      : item.state === 'WAITING_INPUT' ? 'WAIT'
+      : item.state === 'OUTPUTTING' ? 'BUSY'
+      : item.state === 'CONNECTING' ? 'CONN'
+      : String(item.state ?? '')
+    return [
+      padEndVisible(abbreviate(String(item.profileName ?? ''), nameWidth), nameWidth),
+      padEndVisible(String(item.id ?? ''), idWidth),
+      padEndVisible(state, stateWidth),
+    ].join(' ')
   }
 
   private sessionCells(item: Record<string, any>): string[] {
@@ -425,14 +481,17 @@ export class Dashboard implements Component {
     // as legacy bytes (e.g. `\x1b[113u` for `q`, `\x1b[93;5u` for Ctrl+]).
     if (matchesKey(data, '?')) { this.toggleHelp(); return }
     if (matchesKey(data, '/')) { this.beginSearch(); return }
-    if (matchesKey(data, 'q') || matchesKey(data, 'escape') || matchesKey(data, 'ctrl+c')) return this.onQuit?.()
+    if (matchesKey(data, 'q') || matchesKey(data, 'escape') || matchesKey(data, 'ctrl+c')) {
+      this.viewVersion++
+      return this.onQuit?.()
+    }
     if (matchesKey(data, 'tab')) { this.switchView(this.view === 'sessions' ? 'profiles' : 'sessions'); return }
     if (matchesKey(data, '1')) { this.switchView('sessions'); return }
     if (matchesKey(data, '2')) { this.switchView('profiles'); return }
     if (matchesKey(data, 'h') || matchesKey(data, 'left')) { this.switchView('sessions'); return }
     if (matchesKey(data, 'l') || matchesKey(data, 'right')) { this.switchView('profiles'); return }
     if (matchesKey(data, 'r')) { void this.refresh(); return }
-    if (this.items.length === 0) { this.rerender(); return }
+    if (this.loading || this.items.length === 0) { this.rerender(); return }
     if (matchesKey(data, 'j') || matchesKey(data, 'down')) this.moveSelection(1)
     else if (matchesKey(data, 'k') || matchesKey(data, 'up')) this.moveSelection(-1)
     else if (matchesKey(data, 'pageUp')) this.selected = Math.max(0, this.selected - this.visibleCount())
@@ -443,11 +502,30 @@ export class Dashboard implements Component {
       const id = this.items[this.selected]?.id
       if (typeof id === 'string') {
         if (this.view === 'sessions') this.onOpenSession?.(id)
-        else this.onOpenProfile?.(id)
+        else void this.createSession(id)
       }
     }
     this.keepSelectionVisible()
     this.rerender()
+  }
+
+  private async createSession(id: string): Promise<void> {
+    if (this.creating || !this.onOpenProfile) return
+    this.creating = true
+    const version = this.viewVersion
+    this.setMessage(t(this.locale, 'creatingSession'))
+    try {
+      const sessionId = await this.onOpenProfile(id)
+      if (sessionId && version === this.viewVersion) this.onOpenSession?.(sessionId)
+    } catch (error) {
+      if (version === this.viewVersion) this.setMessage(
+        t(this.locale, 'createSessionFailed', { message: error instanceof Error ? error.message : String(error) }),
+        'error',
+      )
+    } finally {
+      this.creating = false
+      if (this.messageKind === 'info' && version === this.viewVersion) this.setMessage('')
+    }
   }
 
   private closeHelp(): void {
@@ -491,9 +569,19 @@ export class Dashboard implements Component {
     this.loaderOverlay = null
   }
 
+  private resetItems(): void {
+    this.allItems = []
+    this.items = []
+    this.activeTotal = 0
+    this.activeMatches = 0
+    this.table = undefined
+  }
+
   private switchView(view: 'sessions' | 'profiles'): void {
     if (this.view === view && !this.loading) return
+    this.viewVersion++
     this.view = view
+    this.resetItems()
     this.selected = 0
     this.viewportStart = 0
     this.searchMode = false
@@ -505,12 +593,12 @@ export class Dashboard implements Component {
   private visibleCount(): number {
     const searchRows = this.searchMode || this.searchQuery ? 1 : 0
     const sessionGroupRows = this.view === 'sessions'
-      ? Number(this.items.some((item) => item.active === true)) + Number(this.items.some((item) => item.active !== true))
+      ? Number(this.activeMatches > 0) + Number(this.items.length > this.activeMatches)
       : 0
     const messageRows = this.message ? 1 : 0
-    const profileDetailRows = this.view === 'profiles' && this.items.length > 0 ? 1 : 0
+    const detailRows = (this.view === 'profiles' || this.compact) && this.items.length > 0 ? 1 : 0
     // header(3) + footer(3) + blank + optional chrome
-    const chromeRows = 3 + 3 + 1 + searchRows + sessionGroupRows + messageRows + profileDetailRows
+    const chromeRows = 3 + 3 + 1 + searchRows + sessionGroupRows + messageRows + detailRows
     return Math.max(1, terminalDimensions().rows - chromeRows)
   }
 
@@ -523,6 +611,13 @@ export class Dashboard implements Component {
   }
 
   private handleSearchInput(data: string): void {
+    const pasted = /^\x1b\[200~([\s\S]*)\x1b\[201~$/.exec(data)
+    if (pasted) {
+      const text = pasted[1]!.replace(/[\r\n\t]+/g, ' ').replace(/[\x00-\x1f\x7f-\x9f]/g, '')
+      this.searchDraft += text
+      this.applySearch(this.searchDraft)
+      return
+    }
     if (matchesKey(data, 'escape') || matchesKey(data, 'ctrl+c')) {
       this.cancelSearch()
       return
@@ -578,6 +673,8 @@ export class Dashboard implements Component {
     this.items = needle
       ? this.allItems.filter((item) => this.searchableText(item).toLocaleLowerCase().includes(needle))
       : [...this.allItems]
+    this.table = undefined
+    this.activeMatches = needle ? this.items.filter(item => item.active === true).length : this.activeTotal
     if (this.view === 'sessions') {
       this.items.sort((left, right) => Number(right.active === true) - Number(left.active === true))
     }
@@ -615,6 +712,11 @@ export class Dashboard implements Component {
 export class TerminalScreen implements Component {
   private readonly terminal = new HeadlessTerminal({ ...currentTerminalSize(), scrollback: 10_000, allowProposedApi: true })
   private manual = false
+  private connection: 'offline' | 'live' | 'replay' = 'offline'
+  private disposed = false
+  private generation = 0
+  private modeChange: Promise<void> | null = null
+  private modeError = ''
   private tookControl = false
   private remoteCols = 0
   private remoteRows = 0
@@ -632,19 +734,57 @@ export class TerminalScreen implements Component {
   invalidate(): void {}
 
   async start(): Promise<void> {
-    this.subscription = await this.client.subscribe({ sessionId: this.sessionId, replay: true }, (event) => this.onEvent(event))
-    const initial = this.subscription.initial as { state?: { mode?: string }; replay?: string }
-    this.manual = initial.state?.mode === 'MANUAL'
-    if (initial.replay) this.terminal.write(initial.replay, () => this.rerender())
-    this.syncSize(currentTerminalSize())
+    const generation = ++this.generation
+    const pending: RpcEvent[] = []
+    let initialized = false
+    const subscription = await this.client.subscribe({ sessionId: this.sessionId, replay: true }, event => {
+      if (generation !== this.generation || this.disposed) return
+      if (initialized) this.onEvent(event)
+      else pending.push(event)
+    })
+    if (this.disposed || generation !== this.generation) {
+      await subscription.unsubscribe().catch(() => {})
+      return
+    }
+    this.subscription = subscription
+    const initial = subscription.initial as { state?: { mode?: string; active?: boolean; state?: string }; replay?: string }
+    this.connection = initial.state?.active === false || initial.state?.state === 'DISCONNECTED' ? 'replay' : 'live'
+    this.manual = this.connection === 'live' && initial.state?.mode === 'MANUAL'
+    if (!this.manual) this.tookControl = false
+    this.modeError = ''
+    const buffer = this.terminal.buffer.active
+    const scrollLine = buffer.viewportY < buffer.baseY ? buffer.viewportY : null
+    this.terminal.reset()
+    if (generation === 1) this.syncSize(currentTerminalSize())
+    else this.syncSize({ cols: this.terminal.cols, rows: this.terminal.rows })
+    if (initial.replay) this.terminal.write(initial.replay, () => {
+      if (generation !== this.generation || this.disposed) return
+      if (scrollLine !== null) this.terminal.scrollToLine(scrollLine)
+      this.rerender()
+    })
+    initialized = true
+    for (const event of pending) this.onEvent(event)
+    this.rerender()
   }
 
   async close(): Promise<void> {
-    if (this.tookControl) await this.client.request('sessions.mode', { id: this.sessionId, mode: 'AUTO' }).catch(() => {})
+    if (this.disposed) return
+    this.disposed = true
+    this.generation++
+    await this.modeChange
+    if (this.tookControl && this.connection === 'live') await this.client.request('sessions.mode', { id: this.sessionId, mode: 'AUTO' }).catch(() => {})
     await this.subscription?.unsubscribe().catch(() => {}); this.terminal.dispose()
   }
 
+  offline(): void {
+    this.connection = 'offline'
+    this.manual = false
+    this.generation++
+    this.rerender()
+  }
+
   async reconnect(): Promise<void> {
+    if (this.disposed) return
     this.subscription?.detach()
     this.subscription = null
     this.remoteCols = 0
@@ -653,17 +793,22 @@ export class TerminalScreen implements Component {
   }
 
   render(width: number): string[] {
-    const modeLabel = this.manual ? t(this.locale, 'manual') : t(this.locale, 'readOnly')
+    const modeLabel = this.connection !== 'live' ? t(this.locale, this.connection)
+      : this.modeChange ? t(this.locale, 'switchingMode')
+      : t(this.locale, this.manual ? 'manual' : 'readOnly')
     const header = [
       borderTop(width, t(this.locale, 'session', { id: this.sessionId }), modeLabel),
       borderRow(width, this.manual ? selected(` ${modeLabel} `) : dim(` ${modeLabel} `)),
       borderBottom(width),
     ]
 
-    const controls = this.manual
-      ? t(this.locale, 'terminalControlsManual')
-      : t(this.locale, 'terminalControlsReadOnly')
-    const footer = borderedPanel(width, [dim(controls)])
+    const controls = this.connection !== 'live' || this.modeChange
+      ? t(this.locale, 'terminalReplayControls')
+      : t(this.locale, this.manual ? 'terminalControlsManual' : 'terminalControlsReadOnly')
+    const short = this.connection !== 'live' || this.modeChange
+      ? t(this.locale, 'compactReplay')
+      : t(this.locale, this.manual ? 'compactManual' : 'compactReadOnly')
+    const footer = borderedPanel(width, [dim(visibleWidth(controls) <= width - 4 ? controls : short), ...(this.modeError ? [this.modeError] : [])])
 
     const chromeRows = header.length + footer.length
     const bodyRows = Math.max(1, terminalDimensions().rows - chromeRows)
@@ -695,16 +840,13 @@ export class TerminalScreen implements Component {
       if (matchesKey(data, 'home')) { this.terminal.scrollToTop(); this.rerender(); return }
       if (matchesKey(data, 'end')) { this.terminal.scrollToBottom(); this.rerender(); return }
     }
-    if (!this.manual && matchesKey(data, 'm')) {
-      void this.client.request('sessions.mode', { id: this.sessionId, mode: 'MANUAL' }).then(() => { this.manual = true; this.tookControl = true; this.rerender() })
-      return
-    }
-    if (this.manual && matchesKey(data, 'ctrl+\\')) {
-      void this.client.request('sessions.mode', { id: this.sessionId, mode: 'AUTO' }).then(() => {
-        this.manual = false
-        this.tookControl = false
-        this.rerender()
+    if (this.connection !== 'live' || this.disposed || this.modeChange) return
+    if ((!this.manual && matchesKey(data, 'm')) || (this.manual && matchesKey(data, 'ctrl+\\'))) {
+      this.modeChange = this.changeMode(!this.manual).finally(() => {
+        this.modeChange = null
+        if (!this.disposed) this.rerender()
       })
+      this.rerender()
       return
     }
     // Drop xterm automatic OSC/DCS replies (color/title queries); they must not reach the PTY.
@@ -725,20 +867,51 @@ export class TerminalScreen implements Component {
     }
   }
 
+  private async changeMode(take: boolean): Promise<void> {
+    const generation = this.generation
+    this.modeError = ''
+    try {
+      await this.client.request('sessions.mode', { id: this.sessionId, mode: take ? 'MANUAL' : 'AUTO' })
+      if (this.connection !== 'live' || (!this.disposed && generation !== this.generation)) return
+      this.manual = take
+      this.tookControl = take
+      if (take && !this.disposed) this.syncSize({ cols: this.terminal.cols, rows: this.terminal.rows })
+    } catch (error) {
+      if (this.connection !== 'live' || this.disposed) return
+      if ((error as { status?: number })?.status === 404) this.showReplay()
+      else this.modeError = t(this.locale, 'error', { message: error instanceof Error ? error.message : String(error) })
+    }
+  }
+
+  private showReplay(): void {
+    this.connection = 'replay'
+    this.manual = false
+    this.tookControl = false
+    this.modeError = ''
+    this.rerender()
+  }
+
   private onEvent(event: RpcEvent): void {
     const data = event.data as Record<string, any>
     if (event.event === 'session.data' && typeof data.raw === 'string') this.terminal.write(data.raw, () => this.rerender())
-    if (event.event === 'session.mode') {
+    if (event.event === 'session.mode' && this.connection === 'live') {
       this.manual = data.mode === 'MANUAL'
-      if (!this.manual) this.tookControl = false
+      if (!this.manual) {
+        this.tookControl = false
+        this.remoteCols = this.remoteRows = 0
+      }
       this.rerender()
     }
-    if (event.event === 'session.closed') this.rerender()
+    if (event.event === 'session.closed' || (event.event === 'session.state' && data.state === 'DISCONNECTED')) this.showReplay()
   }
 
   private syncSize(size: { cols: number; rows: number }): void {
     if (this.terminal.cols !== size.cols || this.terminal.rows !== size.rows) {
       this.terminal.resize(size.cols, size.rows)
+    }
+    if (this.connection !== 'live' || this.disposed || !this.tookControl || !this.manual) {
+      this.remoteCols = this.remoteRows = 0
+      return
     }
     if (this.remoteCols === size.cols && this.remoteRows === size.rows) return
     this.remoteCols = size.cols
@@ -779,7 +952,10 @@ export async function runTui(client: SocketClient, locale = resolveCliLocale()):
     }
     reconnecting = false
   }
-  const onDisconnected = () => { void reconnect() }
+  const onDisconnected = () => {
+    if (screen instanceof TerminalScreen) screen.offline()
+    void reconnect()
+  }
   client.on('disconnected', onDisconnected)
   dashboard.onQuit = () => { tui.stop(); finish() }
   const openSession = (id: string) => {
@@ -791,14 +967,9 @@ export async function runTui(client: SocketClient, locale = resolveCliLocale()):
     void terminal.start().catch(() => terminal.onExit?.())
   }
   dashboard.onOpenSession = openSession
-  dashboard.onOpenProfile = (profileId) => {
-    dashboard.setMessage(t(locale, 'creatingSession'), 'info')
-    void client.request<{ id: string }>('sessions.create', { profileId, ...currentTerminalSize() })
-      .then((session) => openSession(session.id))
-      .catch((error) => dashboard.setMessage(
-        t(locale, 'createSessionFailed', { message: error instanceof Error ? error.message : String(error) }),
-        'error',
-      ))
+  dashboard.onOpenProfile = async profileId => {
+    const session = await client.request<{ id: string }>('sessions.create', { profileId, ...currentTerminalSize() })
+    return session.id
   }
   await dashboard.refresh(); tui.start(); await done
   stopped = true

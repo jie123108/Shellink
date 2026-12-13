@@ -2,7 +2,7 @@
 import { onMounted, ref } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { NInput, NButton, NSpace, useMessage } from 'naive-ui'
-import { setToken, clearToken, api, getSensitiveOpsAuth } from '../api'
+import { setToken, clearToken, api, getSensitiveOpsAuth, uiRoute } from '../api'
 import { useI18n } from 'vue-i18n'
 import ThemeSwitcher from '../components/ThemeSwitcher.vue'
 import LocaleToggle from '../components/LocaleToggle.vue'
@@ -16,7 +16,8 @@ const message = useMessage()
 const { t } = useI18n()
 
 function goHome() {
-  router.replace((route.query.redirect as string) ?? '/')
+  const target = router.resolve(uiRoute(route.query.redirect))
+  void router.replace(target.matched.length && target.path !== '/login' ? target.fullPath : '/')
 }
 
 onMounted(async () => {
@@ -29,6 +30,7 @@ onMounted(async () => {
 })
 
 async function login() {
+  if (loading.value) return
   if (!token.value.trim()) {
     message.warning(t('login.required'))
     return

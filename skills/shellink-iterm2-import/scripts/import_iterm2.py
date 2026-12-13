@@ -297,7 +297,7 @@ def find_existing(candidate: Candidate, profiles: list[dict[str, Any]]) -> dict[
             if profile.get("uniqueId") == candidate.guid:
                 return profile
     for profile in profiles:
-        if profile.get("name") == candidate.name:
+        if not profile.get("uniqueId") and profile.get("name") == candidate.name:
             return profile
     return None
 

@@ -36,21 +36,18 @@ export async function runSharedOps(client: TestClient, sessionId: string): Promi
   expect((up.json as { size: number }).size).toBe(payload.length)
 
   const down = await client.download(sessionId, remotePath)
-  expect(down.status).toBe(200)
+  expect(down.status, down.status === 200 ? undefined : down.body.toString()).toBe(200)
   expect(down.body.toString('utf8')).toBe(payload.toString('utf8'))
   expect(String(down.headers['x-shellink-sha256'] ?? down.headers['X-Shellink-SHA256'])).toBe(sha)
 
   const edit = await client.edit(sessionId, remotePath, [
     { oldText: 'upload-payload', newText: 'edited-payload' },
   ])
-  if (edit.status === 200) {
-    expect((edit.json as { ok: boolean; replaced: number }).ok).toBe(true)
-    const verify = await client.exec(sessionId, `cat ${remotePath}`)
-    expect((verify.json as { output: string }).output).toContain('edited-payload')
-  } else {
-    // Some alpine/busybox PTY paths flake on python heredoc edit; transfer already covered
-    expect([400, 502, 504]).toContain(edit.status)
-  }
+  expect(edit.status, JSON.stringify(edit.json)).toBe(200)
+  expect(edit.json).toMatchObject({ ok: true, replaced: 1 })
+  const verify = await client.exec(sessionId, `cat ${remotePath}`)
+  expect(verify.status).toBe(200)
+  expect((verify.json as { output: string }).output).toContain('edited-payload')
 
   await client.exec(sessionId, `rm -f ${remotePath}`)
 }

@@ -4,8 +4,14 @@ import { EventEmitter } from 'node:events'
 export type JobKind = 'exec' | 'upload' | 'download' | 'edit'
 export type JobStatus = 'RUNNING' | 'DONE' | 'TIMED_OUT' | 'CANCELED' | 'DISCONNECTED' | 'FAILED'
 
+export function isTerminalJob(status: JobStatus): boolean {
+  return status !== 'RUNNING' && status !== 'TIMED_OUT'
+}
+
 const JOB_ID_ALPHABET = '23456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghjkmnpqrstuvwxyz'
 const MAX_JOBS_PER_SESSION = 20
+const CLOSED_TTL = 10 * 60_000
+const MAX_CLOSED_SESSIONS = 100
 
 export interface JobSnapshot {
   id: string
@@ -14,6 +20,7 @@ export interface JobSnapshot {
   command: string | null
   remotePath: string | null
   startSeq: number
+  endSeq: number | null
   startedAt: number
   endedAt: number | null
   timeoutMs: number
@@ -40,8 +47,11 @@ function generateJobId(): string {
  * Long-polling is supported via {@link waitForSettlement}.
  */
 export class ExecJobRegistry {
+  constructor(private readonly currentSeq?: (sessionId: string) => number | undefined) {}
+
   private readonly jobs = new Map<string, JobRecord>()
   private readonly bySession = new Map<string, string[]>()
+  private readonly closed = new Map<string, number>()
   private readonly emitter = new EventEmitter()
 
   create(
@@ -49,6 +59,8 @@ export class ExecJobRegistry {
     kind: JobKind,
     opts: { command?: string; remotePath?: string; startSeq: number; timeoutMs: number },
   ): JobSnapshot {
+    this.pruneClosed()
+    if (this.closed.has(sessionId)) this.clearSession(sessionId)
     const id = this.allocId()
     const record: JobRecord = {
       id,
@@ -57,6 +69,7 @@ export class ExecJobRegistry {
       command: opts.command ?? null,
       remotePath: opts.remotePath ?? null,
       startSeq: opts.startSeq,
+      endSeq: null,
       startedAt: Date.now(),
       endedAt: null,
       timeoutMs: opts.timeoutMs,
@@ -74,6 +87,7 @@ export class ExecJobRegistry {
   }
 
   get(jobId: string): JobSnapshot | undefined {
+    this.pruneClosed()
     const r = this.jobs.get(jobId)
     return r ? this.snapshot(r) : undefined
   }
@@ -94,6 +108,7 @@ export class ExecJobRegistry {
   }
 
   listForSession(sessionId: string): JobSnapshot[] {
+    this.pruneClosed()
     const ids = this.bySession.get(sessionId) ?? []
     return ids
       .map((id) => this.jobs.get(id))
@@ -106,14 +121,15 @@ export class ExecJobRegistry {
   settle(jobId: string, status: JobStatus, extra?: { state?: string | null; error?: string | null; result?: unknown }): boolean {
     const r = this.jobs.get(jobId)
     if (!r) return false
-    const terminal = status === 'DONE' || status === 'CANCELED' || status === 'DISCONNECTED' || status === 'FAILED'
-    const alreadyTerminal = r.status === 'DONE' || r.status === 'CANCELED' || r.status === 'DISCONNECTED' || r.status === 'FAILED'
-    if (alreadyTerminal || r.status === status) return false
+    if (isTerminalJob(r.status) || r.status === status) return false
     r.status = status
     if (extra?.state !== undefined) r.state = extra.state
     if (extra?.error !== undefined) r.error = extra.error
     if (extra?.result !== undefined) r.result = extra.result
-    if (terminal) r.endedAt = Date.now()
+    if (isTerminalJob(status)) {
+      r.endedAt = Date.now()
+      r.endSeq = this.currentSeq?.(r.sessionId) ?? r.startSeq
+    }
     this.emitter.emit(`settled:${jobId}`)
     return true
   }
@@ -131,9 +147,10 @@ export class ExecJobRegistry {
 
   /** Wait until the job reaches a terminal status (DONE/CANCELED/DISCONNECTED/FAILED) or waitMs elapses. */
   async waitUntilTerminal(jobId: string, waitMs: number): Promise<JobSnapshot | undefined> {
-    return this.waitFor(jobId, (s) => s === 'DONE' || s === 'CANCELED' || s === 'DISCONNECTED' || s === 'FAILED', waitMs)
+    return this.waitFor(jobId, isTerminalJob, waitMs)
   }
   private async waitFor(jobId: string, predicate: (s: JobStatus) => boolean, waitMs: number): Promise<JobSnapshot | undefined> {
+    this.pruneClosed()
     const r = this.jobs.get(jobId)
     if (!r) return undefined
     if (predicate(r.status)) return this.snapshot(r)
@@ -154,8 +171,25 @@ export class ExecJobRegistry {
     })
   }
 
-  /** Mark any non-terminal jobs for a session as DISCONNECTED and drop records after notifying waiters. */
+  disconnectSession(sessionId: string): void {
+    const ids = this.bySession.get(sessionId)
+    if (!ids || this.closed.has(sessionId)) return
+    for (const id of ids) this.settle(id, 'DISCONNECTED', { state: 'DISCONNECTED' })
+    this.closed.set(sessionId, Date.now() + CLOSED_TTL)
+    this.pruneClosed()
+  }
+
+  private pruneClosed(): void {
+    const now = Date.now()
+    for (const [id, expires] of this.closed) {
+      if (expires > now && this.closed.size <= MAX_CLOSED_SESSIONS) break
+      this.clearSession(id)
+    }
+  }
+
+  /** Explicit deletion of a session record also removes retained job metadata. */
   clearSession(sessionId: string): void {
+    this.closed.delete(sessionId)
     const ids = this.bySession.get(sessionId)
     if (!ids) return
     for (const id of ids) {
@@ -181,7 +215,7 @@ export class ExecJobRegistry {
     while (i < ids.length && ids.length > MAX_JOBS_PER_SESSION) {
       const id = ids[i]!
       const r = this.jobs.get(id)
-      if (r && r.status === 'RUNNING') {
+      if (r && !isTerminalJob(r.status)) {
         i++
         continue
       }
@@ -198,6 +232,7 @@ export class ExecJobRegistry {
       command: r.command,
       remotePath: r.remotePath,
       startSeq: r.startSeq,
+      endSeq: r.endSeq,
       startedAt: r.startedAt,
       endedAt: r.endedAt,
       timeoutMs: r.timeoutMs,

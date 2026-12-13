@@ -2,7 +2,7 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import { pathToFileURL } from 'node:url'
-import { AGENT_DOC, AGENT_DOC_JSON, AppError, GIT_COMMIT, PROTOCOL_VERSION, RpcErrorCode, VERSION } from '@shellink/protocol'
+import { AGENT_DOC, AGENT_DOC_JSON, AppError, GIT_COMMIT, PROTOCOL_VERSION, RpcErrorCode, sessionEditStartSchema, VERSION } from '@shellink/protocol'
 import { connectDaemon, ensureDaemon, readLogTail, runForeground } from './daemon.js'
 import { runTui } from './tui.js'
 import { formatHelp } from './help.js'
@@ -28,10 +28,13 @@ export function parse(argv: string[]): { words: string[]; flags: Flags } {
     if (value === '-h') { flags.help = true; continue }
     if (value === '-V') { flags.version = true; continue }
     if (!value.startsWith('--')) { words.push(value); continue }
-    const [name, inline] = value.slice(2).split('=', 2)
+    const separator = value.indexOf('=')
+    const name = separator < 0 ? value.slice(2) : value.slice(2, separator)
+    const inline = separator < 0 ? undefined : value.slice(separator + 1)
+    const next = argv[index + 1]
     if (!name) throw new UsageError(t(locale, 'invalidOption', { value }))
     if (inline !== undefined) flags[name] = inline
-    else if (!BOOLEAN_FLAGS.has(name) && argv[index + 1] && !argv[index + 1]!.startsWith('-')) flags[name] = argv[++index]!
+    else if (!BOOLEAN_FLAGS.has(name) && next !== undefined && (next === '-' || !next.startsWith('-'))) flags[name] = argv[++index]!
     else flags[name] = true
   }
   return { words, flags }
@@ -218,13 +221,17 @@ async function handleRpc(words: string[], flags: Flags): Promise<void> {
         output(await withHeartbeat(client, 'upload', sid, client.request('sessions.upload', { id: sid, path: required(flags.path, '--path'), data, timeoutMs: numberFlag(flags.timeout), sha256: flags.sha256 }, socketTimeoutMs(numberFlag(flags.timeout, 120_000)!))), json)
       }
     } else if (action === 'edit') {
+      const sid = required(id, 'session ID')
       const body = await readInput(flags.input)
-      const editTimeoutMs = numberFlag(flags.timeout, body.timeoutMs) ?? 25_000
+      const parsed = sessionEditStartSchema.omit({ id: true }).strict().safeParse(body)
+      if (!parsed.success) throw new UsageError(t(locale, 'invalidEditInput'))
+      const timeoutMs = numberFlag(flags.timeout, parsed.data.timeoutMs)
+      const params = { id: sid, ...parsed.data, timeoutMs }
+      const timeout = socketTimeoutMs(timeoutMs ?? 25_000)
       if (flags.detach === true) {
-        output(await client.request('sessions.editStart', { id: required(id, 'session ID'), path: required(body.path, 'path'), edits: body.edits, timeoutMs: numberFlag(flags.timeout, body.timeoutMs) }, socketTimeoutMs(editTimeoutMs)), json)
+        output(await client.request('sessions.editStart', params, timeout), json)
       } else {
-        const sid = required(id, 'session ID')
-        output(await withHeartbeat(client, 'edit', sid, client.request('sessions.edit', { id: sid, ...body, timeoutMs: numberFlag(flags.timeout, body.timeoutMs) }, socketTimeoutMs(editTimeoutMs))), json)
+        output(await withHeartbeat(client, 'edit', sid, client.request('sessions.edit', params, timeout)), json)
       }
     } else throw new UsageError(`shellink session list|create|state|history|input|exec|exec-status|exec-cancel|download|upload|edit|mode|close|remove-record (${t(locale, 'usage')})`)
   } finally { client.close() }
@@ -262,8 +269,10 @@ export async function main(argv = process.argv.slice(2)): Promise<void> {
 function isDirectRun(): boolean {
   const entry = process.argv[1]
   if (!entry) return false
-  try { return import.meta.url === pathToFileURL(path.resolve(entry)).href }
-  catch { return false }
+  try {
+    return import.meta.url === pathToFileURL(path.resolve(entry)).href ||
+      import.meta.url === pathToFileURL(fs.realpathSync(entry)).href
+  } catch { return false }
 }
 
 if (isDirectRun()) {

@@ -1,3 +1,4 @@
+import fs from 'node:fs'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { AppError, RpcErrorCode } from '@shellink/protocol'
 import { formatHelp } from '../src/help.js'
@@ -11,6 +12,15 @@ afterEach(() => {
 })
 
 describe('session job CLI helpers', () => {
+  it('preserves stdin, equals signs and boolean options', () => {
+    expect(parse(['profile', 'create', '--input', '-', '--json'])).toEqual({
+      words: ['profile', 'create'], flags: { input: '-', json: true },
+    })
+    const command = 'printf "%s\\n" "a=b=c"'
+    expect(parse(['--command=' + command, '--detach']).flags).toEqual({ command, detach: true })
+    expect(parse(['--input', '--json']).flags).toEqual({ input: true, json: true })
+  })
+
   it('parses --detach as a boolean flag', () => {
     const { words, flags } = parse(['session', 'exec', 'abc12345', '--command', 'sleep 1', '--detach', '--json'])
     expect(words).toEqual(['session', 'exec', 'abc12345'])
@@ -48,6 +58,18 @@ describe('session job CLI helpers', () => {
 })
 
 describe('session job CLI RPC routing', () => {
+  it.each([false, true])('rejects an edit payload with a session ID before writing, detach=%s', async (detach) => {
+    const client = { request: vi.fn(), close: vi.fn() }
+    vi.spyOn(daemon, 'ensureDaemon').mockResolvedValue(client as unknown as SocketClient)
+    vi.spyOn(fs, 'readFileSync').mockReturnValue(JSON.stringify({
+      id: 'other', path: 'file', edits: [{ oldText: 'old', newText: 'new' }],
+    }))
+    const args = ['session', 'edit', 'sessionA', '--input', 'edits.json', ...(detach ? ['--detach'] : [])]
+    await expect(main(args)).rejects.toThrow(/JSON/)
+    expect(client.request).not.toHaveBeenCalled()
+    expect(client.close).toHaveBeenCalled()
+  })
+
   it('exec --detach / exec-status / exec-cancel hit the expected RPC methods and timeouts', async () => {
     const requests: Array<{ method: string; params: unknown; timeoutMs?: number }> = []
     const client = {

@@ -15,6 +15,102 @@ function stripAnsi(text: string): string {
 }
 
 describe('TUI dashboard navigation', () => {
+  it('follows the selected ID on refresh and uses a neighbour after removal', async () => {
+    const rows = (ids: string[]) => ids.map(id => ({ id, active: true }))
+    const replies = { 'sessions.list': rows(['a', 'b', 'c']) }
+    const { dashboard } = dashboardWith(replies)
+    dashboard.onOpenSession = vi.fn()
+    await dashboard.refresh()
+    dashboard.handleInput('j')
+    replies['sessions.list'] = rows(['new', 'a', 'b', 'c'])
+    await dashboard.refresh()
+    dashboard.handleInput('\r')
+    expect(dashboard.onOpenSession).toHaveBeenLastCalledWith('b')
+    replies['sessions.list'] = rows(['new', 'a', 'c'])
+    await dashboard.refresh()
+    dashboard.handleInput('\r')
+    expect(dashboard.onOpenSession).toHaveBeenLastCalledWith('c')
+  })
+
+  it('ignores an old response after a tab switch', async () => {
+    let finish!: (value: unknown[]) => void
+    const { dashboard } = dashboardWith({
+      'sessions.list': new Promise(resolve => { finish = resolve }),
+      'profiles.list': [{ id: 'profile', name: 'prod' }],
+    })
+    const stale = dashboard.refresh()
+    dashboard.handleInput('2')
+    dashboard.onOpenProfile = vi.fn()
+    await vi.waitFor(() => expect(dashboard.render(80).join('\n')).toContain('prod'))
+    finish([{ id: 'session' }])
+    await stale
+    dashboard.handleInput('\r')
+    expect(dashboard.onOpenProfile).toHaveBeenCalledWith('profile')
+  })
+
+  it('submits once on double enter, retries after failure and never opens a stale session', async () => {
+    const { dashboard } = dashboardWith({ 'profiles.list': [{ id: 'p', name: 'test' }], 'sessions.list': [] })
+    dashboard.handleInput('2')
+    await vi.waitFor(() => expect(dashboard.render(80).join('\n')).toContain('test'))
+    let finish!: (id: string) => void
+    dashboard.onOpenProfile = vi.fn()
+      .mockRejectedValueOnce(new Error('busy'))
+      .mockImplementation(() => new Promise<string>(resolve => { finish = resolve }))
+    dashboard.onOpenSession = vi.fn()
+    dashboard.handleInput('\r')
+    dashboard.handleInput('\r')
+    await vi.waitFor(() => expect(dashboard.render(80).join('\n')).toContain('busy'))
+    expect(dashboard.onOpenProfile).toHaveBeenCalledTimes(1)
+    dashboard.handleInput('\r')
+    dashboard.handleInput('\r')
+    expect(dashboard.onOpenProfile).toHaveBeenCalledTimes(2)
+    dashboard.handleInput('1')
+    finish('late')
+    await Promise.resolve()
+    expect(dashboard.onOpenSession).not.toHaveBeenCalled()
+  })
+
+  it('keeps a single selection in view when the viewport or message height changes', async () => {
+    const original = process.env.LINES
+    const cols = process.env.COLUMNS
+    const items = Array.from({ length: 27 }, (_, i) => ({ id: 'test-' + (i + 1), active: i < 4 }))
+    const { dashboard } = dashboardWith({ 'sessions.list': items })
+    try {
+      process.env.COLUMNS = '80'
+      process.env.LINES = '24'
+      await dashboard.refresh()
+      for (let i = 0; i < 11; i++) dashboard.handleInput('j')
+      for (const rows of [24, 12, 16, 24]) {
+        process.env.LINES = String(rows)
+        dashboard.setMessage(rows === 12 ? 'Message' : '')
+        const lines = dashboard.render(80).map(stripAnsi)
+        expect(lines.filter(line => line.startsWith('❯'))).toHaveLength(1)
+        expect(lines.find(line => line.startsWith('❯'))).toContain('test-12')
+      }
+    } finally {
+      if (original == null) delete process.env.LINES
+      else process.env.LINES = original
+      if (cols == null) delete process.env.COLUMNS
+      else process.env.COLUMNS = cols
+    }
+  })
+
+  it('treats bracketed paste as single-line search text, never shortcuts', async () => {
+    const { dashboard } = dashboardWith({ 'sessions.list': [
+      { id: 'a', profileName: '北京 q' }, { id: 'b', profileName: 'beijing' },
+    ] })
+    dashboard.onOpenSession = vi.fn()
+    dashboard.onQuit = vi.fn()
+    await dashboard.refresh()
+    dashboard.handleInput('/')
+    dashboard.handleInput('\x1b[200~北京\r\nq\x1b[201~')
+    const view = stripAnsi(dashboard.render(80).join('\n'))
+    expect(view).toContain('/北京 q')
+    expect(view).not.toContain('beijing')
+    expect(dashboard.onOpenSession).not.toHaveBeenCalled()
+    expect(dashboard.onQuit).not.toHaveBeenCalled()
+  })
+
   it('renders English chrome when an English locale is selected', async () => {
     const { dashboard } = dashboardWith({}, 'en-US')
     await dashboard.refresh()
@@ -133,6 +229,29 @@ describe('TUI dashboard navigation', () => {
     expect(plain).toMatch(/○ done1\s+AUTO\s+old\s+root@o\s+12-31 23:59/)
   })
 
+  it('only reads offscreen rows again when data or filters change', async () => {
+    const read = vi.fn(() => 'end')
+    const rows = Array.from({ length: 300 }, (_, i) => ({ id: 'row-' + i, profileName: 'host' }))
+    Object.defineProperty(rows.at(-1)!, 'profileName', { get: read })
+    const { dashboard } = dashboardWith({ 'sessions.list': rows })
+    await dashboard.refresh()
+    dashboard.render(80)
+    expect(read).toHaveBeenCalled()
+    read.mockClear()
+    for (const width of [80, 45, 100, 160, 80]) {
+      dashboard.handleInput('j')
+      dashboard.render(width)
+    }
+    expect(read).not.toHaveBeenCalled()
+    read.mockReturnValue('newest')
+    await dashboard.refresh()
+    dashboard.handleInput('G')
+    expect(stripAnsi(dashboard.render(100).join('\n'))).toContain('newest')
+    dashboard.handleInput('/')
+    for (const key of 'newest') dashboard.handleInput(key)
+    expect(stripAnsi(dashboard.render(100).join('\n'))).toMatch(/❯.*newest/)
+  })
+
   it('aligns session columns across rows', async () => {
     const { dashboard } = dashboardWith({
       'sessions.list': [
@@ -168,6 +287,27 @@ describe('TUI dashboard navigation', () => {
     expect(quit).toHaveBeenCalledTimes(1)
     dashboard.handleInput('\x1b')
     expect(quit).toHaveBeenCalledTimes(2)
+  })
+
+  it.each(['zh-CN', 'en-US'] as const)('keeps names, target and quit visible at 45 columns in %s', async locale => {
+    const { dashboard } = dashboardWith({
+      'sessions.list': ['东区', '西区'].map((name, i) => ({
+        id: 'abc0000' + i, state: 'WAITING_INPUT', mode: 'AUTO', active: true,
+        profileName: 'Review 超长名称的生产环境连接-' + name, target: 'user@node' + i,
+      })),
+    }, locale)
+    await dashboard.refresh()
+    const lines = () => dashboard.render(45).map(stripAnsi)
+    const first = lines()
+    expect(first.join('\n')).toMatch(/❯.*东区.*abc00000 WAIT *\n.*user@node0/)
+    expect(first.join('\n')).toMatch(/西区.*abc00001 WAIT/)
+    expect(first.join('\n')).not.toContain('user@node1')
+    expect(first.at(-2)).toContain(locale === 'zh-CN' ? 'q 退出' : 'q quit')
+    dashboard.handleInput('j')
+    expect(lines().join('\n')).toMatch(/❯.*西区.*abc00001 WAIT *\n.*user@node1/)
+    for (const width of [20, 32, 45, 77, 78]) {
+      expect(dashboard.render(width).every(line => visibleWidth(line) <= width)).toBe(true)
+    }
   })
 
   it('keeps every rendered line within terminal width on narrow terminals', async () => {

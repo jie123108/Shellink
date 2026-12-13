@@ -133,11 +133,12 @@ function handleTerminalConnection(ws: WebSocket, sessionId: string): void {
       return
     }
     if (msg.type === 'resize' && msg.cols && msg.rows) {
-      try { sessionService.resize(sessionId, msg.cols, msg.rows) } catch {}
+      try { sessionService.resize(sessionId, msg.cols, msg.rows, ws) } catch {}
     }
   })
 
   ws.on('close', () => {
+    live?.releaseSize(ws)
     liveCollapse.flush()
     bus.off('session.data', onData)
     bus.off('session.state', onState)

@@ -16,6 +16,54 @@ describe('headless terminal rendering', () => {
     terminal.dispose()
   })
 
+  it('keeps closed history read-only even when the last reported mode was manual', async () => {
+    const request = vi.fn()
+    const subscribe = async () => ({ initial: { state: { active: false, mode: 'MANUAL' }, replay: 'old' }, unsubscribe: async () => {} })
+    const screen = new TerminalScreen({ request, subscribe } as unknown as SocketClient, 'closed', vi.fn(), 'en-US')
+    await screen.start()
+    screen.handleInput('m')
+    expect(screen.render(70).join('\n')).toContain('HISTORY')
+    expect(screen.render(80).join('\n')).not.toContain('take control')
+    expect(screen.render(45).at(-2)).toContain('Ctrl+] leave')
+    expect(screen.render(45).at(-2)).not.toContain('take control')
+    await screen.close()
+    expect(request).not.toHaveBeenCalled()
+  })
+
+  it('ignores a takeover response received after a close event', async () => {
+    let emit!: (event: object) => void
+    let resolve!: () => void
+    const request = vi.fn((method: string) => method === 'sessions.mode'
+      ? new Promise<void>(done => { resolve = done }) : Promise.resolve())
+    const subscribe = async (_: unknown, listener: typeof emit) => {
+      emit = listener
+      return { initial: { state: { active: true } }, unsubscribe: async () => {} }
+    }
+    const screen = new TerminalScreen({ request, subscribe } as unknown as SocketClient, 'close-late', vi.fn(), 'en-US')
+    await screen.start()
+    request.mockClear()
+    screen.handleInput('m')
+    screen.handleInput('m')
+    emit({ event: 'session.closed', data: {} })
+    resolve()
+    await Promise.resolve()
+    screen.handleInput('x')
+    expect(screen.render(80).join('\n')).toContain('HISTORY')
+    await screen.close()
+    expect(request).toHaveBeenCalledTimes(1)
+  })
+
+  it('renders takeover failures in place and allows retry', async () => {
+    const request = vi.fn(async (method: string) => { if (method === 'sessions.mode') throw new Error('busy') })
+    const subscribe = async () => ({ initial: { state: { active: true } }, unsubscribe: async () => {} })
+    const screen = new TerminalScreen({ request, subscribe } as unknown as SocketClient, 'denied', vi.fn(), 'en-US')
+    await screen.start()
+    screen.handleInput('m')
+    await vi.waitFor(() => expect(screen.render(80).join('\n')).toContain('busy'))
+    expect(screen.render(80).join('\n')).toContain('take control')
+    await screen.close()
+  })
+
   it('pages through replayed history and jumps to the first and latest pages', async () => {
     const replay = Array.from({ length: 60 }, (_, index) => `history-${index + 1}\r\n`).join('')
     const unsubscribe = vi.fn(async () => {})
@@ -24,7 +72,7 @@ describe('headless terminal rendering', () => {
     const rerender = vi.fn()
     const screen = new TerminalScreen({ subscribe, request } as unknown as SocketClient, 'history-session', rerender, 'en-US')
     await screen.start()
-    expect(request).toHaveBeenCalledWith('sessions.resize', expect.objectContaining({ id: 'history-session', cols: 80 }))
+    expect(request).not.toHaveBeenCalledWith('sessions.resize', expect.anything())
     await vi.waitFor(() => expect(screen.render(80).join('\n')).toContain('history-60'))
 
     screen.handleInput('\x1b[5~')
@@ -41,6 +89,28 @@ describe('headless terminal rendering', () => {
     expect(screen.render(80).join('\n')).toContain('history-60')
     await screen.close()
     expect(unsubscribe).toHaveBeenCalled()
+  })
+
+  it('replaces replay on reconnect and preserves scrollback while new output arrives', async () => {
+    let replay = Array.from({ length: 60 }, (_, i) => `line-${i}\r\n`).join('') + 'REPLAY_MARKER\r\n'
+    const subscribe = async () => ({ initial: { state: { mode: 'AUTO' }, replay }, unsubscribe: async () => {}, detach: vi.fn() })
+    const render = vi.fn()
+    const screen = new TerminalScreen({ subscribe } as unknown as SocketClient, 'repeat', render, 'en-US')
+    const view = () => screen.render(80).join('\n')
+    await screen.start()
+    await vi.waitFor(() => expect(view()).toContain('REPLAY_MARKER'))
+    screen.handleInput('\x1b[H')
+    await screen.reconnect()
+    await vi.waitFor(() => expect(view()).toContain('line-0'))
+    replay += 'OFFLINE_MARKER\r\n'
+    await screen.reconnect()
+    await vi.waitFor(() => expect(view()).toContain('line-0'))
+    screen.handleInput('\x1b[F')
+    expect(view().match(/REPLAY_MARKER/g)).toHaveLength(1)
+    expect(view().match(/OFFLINE_MARKER/g)).toHaveLength(1)
+    const xterm = (screen as unknown as { terminal: TerminalType }).terminal
+    expect(xterm.buffer.active.length).toBeLessThan(70)
+    await screen.close()
   })
 
   it('reconnects the event subscription after a daemon restart', async () => {
@@ -62,13 +132,16 @@ describe('headless terminal rendering', () => {
     screen.handleInput('m')
     await vi.waitFor(() => expect(request).toHaveBeenCalledWith('sessions.mode', { id: 'mode-session', mode: 'MANUAL' }))
     await vi.waitFor(() => expect(screen.render(80).join('\n')).toContain('MANUAL'))
+    expect(request).toHaveBeenCalledWith('sessions.resize', expect.objectContaining({ id: 'mode-session', cols: 80 }))
     expect(screen.render(80).join('\n')).toContain('Ctrl+\\ release control')
+    expect(screen.render(45).at(-2)).toContain('Ctrl+\\ release  Ctrl+] leave')
 
     request.mockClear()
     screen.handleInput('\x1c')
     await vi.waitFor(() => expect(request).toHaveBeenCalledWith('sessions.mode', { id: 'mode-session', mode: 'AUTO' }))
     expect(request).not.toHaveBeenCalledWith('sessions.input', expect.anything())
     await vi.waitFor(() => expect(screen.render(80).join('\n')).toContain('READ ONLY'))
+    expect(screen.render(45).at(-2)).toContain('m take control  Ctrl+] leave')
 
     request.mockClear()
     await screen.close()

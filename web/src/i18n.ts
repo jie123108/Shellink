@@ -25,7 +25,7 @@ const messages = {
     },
     common: {
       create: '创建', cancel: '取消', save: '保存', delete: '删除', edit: '编辑', close: '关闭',
-      refresh: '刷新', history: '历史', download: '下载', upload: '上传', back: '返回', actions: '操作',
+      copy: '复制', copied: '已复制', copyFailed: '复制失败，请手动选择', refresh: '刷新', history: '历史', download: '下载', upload: '上传', back: '返回', actions: '操作',
       name: '名称', target: '目标', command: '命令', host: '主机', port: '端口', username: '用户名',
       password: '密码', privateKey: '私钥', passphrase: '私钥口令', authentication: '认证方式',
       connectionType: '连接类型', terminalType: '终端类型', columnsRows: '列 x 行',
@@ -50,6 +50,7 @@ const messages = {
       purged: '已删除 {count} 条会话记录',
     },
     profiles: {
+      empty: '没有符合条件的配置', copyTarget: '复制目标',
       title: '连接配置', newProfile: '新建配置', editProfile: '编辑配置', filter: '关键词过滤（名称 / 目标 / 唯一 ID）',
       namePlaceholder: '如：迅雷跳板机-a019177', commandPlaceholder: '如：expect ~/.ssh/remote/jump-script host01',
       uniqueId: '唯一 ID', uniqueIdPlaceholder: '可选：主机名、IP，或外部系统 Guid',
@@ -60,15 +61,19 @@ const messages = {
       created: '已创建', deleted: '已删除',
     },
     session: {
+      transferManual: '请先释放接管', transferBusy: '等待命令完成', transferRunning: '文件传输中',
       newSession: '新建会话', profileSearch: '输入关键词筛选连接配置', monitoringDisconnected: '监控连接断开',
-      manualControl: '手动接管', closeSession: '关闭会话', closeConfirm: '确认关闭该会话？',
+      created: '会话 {id} 已创建，可在仪表盘打开', closeTab: '关闭标签 {id}，保留会话', manualControl: '手动接管', closeSession: '关闭会话', closeConfirm: '确认关闭该会话？',
       downloadTitle: '从远端下载', uploadTitle: '上传到远端', remotePath: '远程路径', remoteTargetPath: '远程目标路径',
       localFile: '本机文件', dropFile: '点击或拖拽文件到此处', closed: '会话已关闭',
       downloadRequired: '请输入远程路径', uploadPathRequired: '请输入远程目标路径', uploadFileRequired: '请选择要上传的文件',
       downloaded: '已下载 {filename}（{size} 字节）', uploaded: '已上传到 {path}（{size} 字节）',
       closedTerminal: '[会话已断开: {reason}]',
     },
-    history: { title: '会话历史审查', empty: '（暂无输出记录）' },
+    history: {
+      title: '会话历史审查', empty: '（暂无输出记录）', older: '更早', newer: '较新', latest: '跳至最新',
+      search: '在本页查找', previous: '上一处', next: '下一处', copy: '复制本页', retry: '重试',
+    },
     webhookMessages: {
       title: 'Webhook 消息', callbackUrl: '回调地址', empty: '暂未收到 Webhook 消息',
       receivedAt: '接收时间', copied: '回调地址已复制', copyFailed: '复制失败', clear: '清空',
@@ -87,7 +92,7 @@ const messages = {
     },
     common: {
       create: 'Create', cancel: 'Cancel', save: 'Save', delete: 'Delete', edit: 'Edit', close: 'Close',
-      refresh: 'Refresh', history: 'History', download: 'Download', upload: 'Upload', back: 'Back', actions: 'Actions',
+      copy: 'Copy', copied: 'Copied', copyFailed: 'Copy failed. Select the text manually.', refresh: 'Refresh', history: 'History', download: 'Download', upload: 'Upload', back: 'Back', actions: 'Actions',
       name: 'Name', target: 'Target', command: 'Command', host: 'Host', port: 'Port', username: 'Username',
       password: 'Password', privateKey: 'Private key', passphrase: 'Passphrase', authentication: 'Authentication',
       connectionType: 'Connection type', terminalType: 'Terminal type', columnsRows: 'Columns x rows',
@@ -112,7 +117,8 @@ const messages = {
       purged: 'Deleted {count} session record(s)',
     },
     profiles: {
-      title: 'Connection Profiles', newProfile: 'New profile', editProfile: 'Edit profile', filter: 'Filter by name, target, or unique ID',
+      empty: 'No matching profiles', copyTarget: 'Copy target',
+      title: 'Connection Profiles', newProfile: 'New profile', editProfile: 'Edit profile', filter: 'Name, target, or unique ID',
       namePlaceholder: 'Example: bastion-a019177', commandPlaceholder: 'Example: expect ~/.ssh/remote/jump-script host01',
       uniqueId: 'Unique ID', uniqueIdPlaceholder: 'Optional: hostname, IP, or external Guid',
       ssh: 'Direct SSH', commandType: 'Command (expect script, etc.)', command: 'Command', key: 'Private key',
@@ -122,15 +128,19 @@ const messages = {
       created: 'Profile created', deleted: 'Profile deleted',
     },
     session: {
+      transferManual: 'Release manual control first', transferBusy: 'Waiting for the command to finish', transferRunning: 'Transfer in progress',
       newSession: 'New session', profileSearch: 'Filter connection profiles', monitoringDisconnected: 'Monitoring connection closed',
-      manualControl: 'Manual control', closeSession: 'Close session', closeConfirm: 'Close this session?',
+      created: 'Session {id} was created. Open it from the dashboard.', closeTab: 'Close tab {id} and keep the session', manualControl: 'Manual control', closeSession: 'Close session', closeConfirm: 'Close this session?',
       downloadTitle: 'Download from remote', uploadTitle: 'Upload to remote', remotePath: 'Remote path', remoteTargetPath: 'Remote target path',
       localFile: 'Local file', dropFile: 'Click or drag a file here', closed: 'Session closed',
       downloadRequired: 'Enter a remote path', uploadPathRequired: 'Enter a remote target path', uploadFileRequired: 'Choose a file to upload',
       downloaded: 'Downloaded {filename} ({size} bytes)', uploaded: 'Uploaded to {path} ({size} bytes)',
       closedTerminal: '[Session closed: {reason}]',
     },
-    history: { title: 'Session History', empty: '(No output recorded)' },
+    history: {
+      title: 'Session History', empty: '(No output recorded)', older: 'Older', newer: 'Newer', latest: 'Jump to latest',
+      search: 'Find on this page', previous: 'Previous match', next: 'Next match', copy: 'Copy page', retry: 'Retry',
+    },
     webhookMessages: {
       title: 'Webhook Messages', callbackUrl: 'Callback URL', empty: 'No webhook messages received',
       receivedAt: 'Received', copied: 'Callback URL copied', copyFailed: 'Copy failed', clear: 'Clear',

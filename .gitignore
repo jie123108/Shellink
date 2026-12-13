@@ -27,3 +27,4 @@ __pycache__/
 *.pid
 *.sock
 master.key
+target/
